@@ -20,7 +20,7 @@ import (
 // timelapse builds a GIF out of the images a webcam took in the last 24 hours.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
 	now := time.Now()
-	res, err := client.GetImages(ctx, w.Code, ashcam.TimeRange(now.Add(-24*time.Hour), now))
+	res, err := client.GetImages(ctx, w.Code, ashcam.TimeRange(now.Add(-24*time.Hour), now), ashcam.OldestImageFirst())
 	if err != nil {
 		return nil, fmt.Errorf("unable to get images, err: %w", err)
 	}
@@ -31,7 +31,6 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	if len(day) >= 2 {
 		images = day
 	}
-	slices.Reverse(images)
 	const maxFrames, maxWidth = 20, 400
 	if len(images) > maxFrames {
 		sampled := make([]ashcam.Image, maxFrames)
@@ -54,10 +53,13 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 				return
 			}
 			defer res.Body.Close()
-			src, err := jpeg.Decode(res.Body)
+			decoded, err := jpeg.Decode(res.Body)
 			if err != nil {
 				return
 			}
+			// Every image the JPEG decoder returns has the typed accessors, which
+			// don't allocate a color per pixel.
+			src := decoded.(image.RGBA64Image)
 
 			bounds := src.Bounds()
 			width := min(bounds.Dx(), maxWidth)
@@ -65,7 +67,7 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 			scaled := image.NewRGBA(image.Rect(0, 0, width, height))
 			for y := range height {
 				for x := range width {
-					scaled.Set(x, y, src.At(bounds.Min.X+x*bounds.Dx()/width, bounds.Min.Y+y*bounds.Dy()/height))
+					scaled.SetRGBA64(x, y, src.RGBA64At(bounds.Min.X+x*bounds.Dx()/width, bounds.Min.Y+y*bounds.Dy()/height))
 				}
 			}
 			frame := image.NewPaletted(scaled.Rect, palette.Plan9)
