@@ -125,13 +125,9 @@ func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unable to get webcams, err: %w", err)
 	}
-	webcams := make(map[string][]ashcam.Webcam)
 	names := make(map[string]string, len(catalog))
 	for _, w := range catalog {
 		names[w.Code] = w.Name
-		if w.VNum != "" && time.Since(w.NewestImage.Time) < 24*time.Hour {
-			webcams[w.VNum] = append(webcams[w.VNum], w)
-		}
 	}
 	night := func(w ashcam.Webcam) int {
 		if w.NewestImage.TimeOfDay == ashcam.Night {
@@ -139,10 +135,16 @@ func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
 		}
 		return 0
 	}
-	for _, list := range webcams {
-		slices.SortFunc(list, func(a, b ashcam.Webcam) int {
+	webcams := make(map[string][]ashcam.Webcam)
+	for _, v := range ashcam.Volcanoes(catalog) {
+		fresh := slices.DeleteFunc(v.Webcams, func(w ashcam.Webcam) bool { return time.Since(w.NewestImage.Time) >= 24*time.Hour })
+		if len(fresh) == 0 {
+			continue
+		}
+		slices.SortFunc(fresh, func(a, b ashcam.Webcam) int {
 			return cmp.Or(cmp.Compare(night(a), night(b)), b.NewestImage.Time.Compare(a.NewestImage.Time))
 		})
+		webcams[v.VNum] = fresh
 	}
 
 	return &snapshot{volcanoes: volcanoes, webcams: webcams, names: names}, nil

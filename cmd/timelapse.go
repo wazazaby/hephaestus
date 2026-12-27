@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"image"
@@ -9,7 +10,6 @@ import (
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
-	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -25,7 +25,10 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	}
 
 	// Night images are mostly black, they are only used when there is nothing else.
-	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool { return i.TimeOfDay == ashcam.Night })
+	// The API doesn't flag every image, the sun tells for the others.
+	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool {
+		return cmp.Or(i.TimeOfDay, i.Sun.TimeOfDay()) == ashcam.Night
+	})
 	if len(day) >= 2 {
 		images = day
 	}
@@ -42,16 +45,11 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	var wg sync.WaitGroup
 	for i, img := range images {
 		wg.Go(func() {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, img.URL, nil)
+			data, err := client.Download(ctx, img.URL)
 			if err != nil {
 				return
 			}
-			res, err := httpClient.Do(req)
-			if err != nil {
-				return
-			}
-			defer res.Body.Close()
-			decoded, err := jpeg.Decode(res.Body)
+			decoded, err := jpeg.Decode(bytes.NewReader(data))
 			if err != nil {
 				return
 			}
