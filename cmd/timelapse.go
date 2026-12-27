@@ -19,15 +19,13 @@ import (
 
 // timelapse builds a GIF out of the images a webcam took in the last 24 hours.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
-	now := time.Now()
-	res, err := client.GetImages(ctx, w.Code, ashcam.TimeRange(now.Add(-24*time.Hour), now), ashcam.OldestImageFirst())
+	images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour), OldestFirst: true})
 	if err != nil {
 		return nil, fmt.Errorf("unable to get images, err: %w", err)
 	}
 
 	// Night images are mostly black, they are only used when there is nothing else.
-	images := res.Images
-	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool { return i.IsNightTime == ashcam.StateYes })
+	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool { return i.TimeOfDay == ashcam.Night })
 	if len(day) >= 2 {
 		images = day
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -32,8 +33,9 @@ func main() {
 	defer stop()
 
 	b := &bot{
-		logger:        logger,
-		client:        ashcam.NewClient(ashcam.WithHTTPClient(httpClient)),
+		logger: logger,
+		// ashcam-go retries by itself, so it gets the transport without the retry.
+		client:        ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: usgsTransport})),
 		alertChannels: map[string]string{},
 	}
 

@@ -64,7 +64,7 @@ func volcanoEmbed(ctx context.Context, snap *snapshot, v volcano) (*discordgo.Me
 	if cams := snap.webcams[v.VNum]; len(cams) > 0 {
 		embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
 		embed.Footer.Text += ", live from " + cams[0].Name
-		embed.Timestamp = cams[0].NewestImage.Date.Format(time.RFC3339)
+		embed.Timestamp = cams[0].NewestImage.Time.Format(time.RFC3339)
 	} else if info.ImageURL != "" {
 		embed.Image = &discordgo.MessageEmbedImage{URL: info.ImageURL}
 	}
@@ -172,7 +172,7 @@ func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 			URL:       w.ExternalURL,
 			Color:     color,
 			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-			Timestamp: w.NewestImage.Date.Format(time.RFC3339),
+			Timestamp: w.NewestImage.Time.Format(time.RFC3339),
 		})
 	}
 	return embeds
@@ -189,7 +189,7 @@ func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 			Title:     w.Name + ", now",
 			Color:     color,
 			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-			Timestamp: w.NewestImage.Date.Format(time.RFC3339),
+			Timestamp: w.NewestImage.Time.Format(time.RFC3339),
 		},
 	}
 }
@@ -197,19 +197,19 @@ func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 // activityEmbeds shows the newest images USGS flagged as volcanic activity in
 // the last 30 days.
 func activityEmbeds(ctx context.Context, client *ashcam.Client, snap *snapshot) ([]*discordgo.MessageEmbed, error) {
-	res, err := client.GetInterestingImages(ctx, 30)
+	images, err := client.InterestingImages(ctx, 30)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get interesting images, err: %w", err)
 	}
-	slices.SortFunc(res.Images, func(a, b ashcam.Image) int { return cmp.Compare(b.Timestamp, a.Timestamp) })
+	slices.SortFunc(images, func(a, b ashcam.Image) int { return b.Time.Compare(a.Time) })
 
 	var embeds []*discordgo.MessageEmbed
-	for _, img := range res.Images[:min(len(res.Images), 4)] {
+	for _, img := range images[:min(len(images), 4)] {
 		embeds = append(embeds, &discordgo.MessageEmbed{
 			Title:     cmp.Or(snap.names[img.WebcamCode], img.WebcamCode),
 			Color:     0xe74c3c,
 			Image:     &discordgo.MessageEmbedImage{URL: img.URL},
-			Timestamp: img.Date.Format(time.RFC3339),
+			Timestamp: img.Time.Format(time.RFC3339),
 		})
 	}
 	return embeds, nil

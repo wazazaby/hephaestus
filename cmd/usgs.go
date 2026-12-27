@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -85,11 +84,12 @@ func (t retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 var (
-	httpClient = &http.Client{Transport: retryTransport{&http.Transport{
+	usgsTransport = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		ResponseHeaderTimeout: 4 * time.Second,
-	}}}
-	infos sync.Map
+	}
+	httpClient = &http.Client{Transport: retryTransport{usgsTransport}}
+	infos      sync.Map
 )
 
 func getJSON[T any](ctx context.Context, url string) (T, error) {
@@ -121,28 +121,27 @@ func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
 	volcanoes = slices.DeleteFunc(volcanoes, func(v volcano) bool { return v.VNum == "" })
 	slices.SortFunc(volcanoes, func(a, b volcano) int { return cmp.Compare(a.Name, b.Name) })
 
-	res, err := cams.GetWebcams(ctx)
+	catalog, err := cams.Webcams(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get webcams, err: %w", err)
 	}
 	webcams := make(map[string][]ashcam.Webcam)
-	names := make(map[string]string, len(res.Webcams))
-	for _, w := range res.Webcams {
+	names := make(map[string]string, len(catalog))
+	for _, w := range catalog {
 		names[w.Code] = w.Name
-		if w.VNum != 0 && time.Since(w.NewestImage.Date.Time) < 24*time.Hour {
-			vnum := strconv.Itoa(w.VNum)
-			webcams[vnum] = append(webcams[vnum], w)
+		if w.VNum != "" && time.Since(w.NewestImage.Time) < 24*time.Hour {
+			webcams[w.VNum] = append(webcams[w.VNum], w)
 		}
 	}
 	night := func(w ashcam.Webcam) int {
-		if w.NewestImage.IsNightTime == ashcam.StateYes {
+		if w.NewestImage.TimeOfDay == ashcam.Night {
 			return 1
 		}
 		return 0
 	}
 	for _, list := range webcams {
 		slices.SortFunc(list, func(a, b ashcam.Webcam) int {
-			return cmp.Or(cmp.Compare(night(a), night(b)), cmp.Compare(b.NewestImage.Timestamp, a.NewestImage.Timestamp))
+			return cmp.Or(cmp.Compare(night(a), night(b)), b.NewestImage.Time.Compare(a.NewestImage.Time))
 		})
 	}
 
