@@ -5,7 +5,7 @@ go 1.26
 require (
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/vrischmann/envconfig v1.3.0
-	github.com/wazazaby/ashcam-go v0.0.0-20261227231919-d81471dfd338
+	github.com/wazazaby/ashcam-go v0.1.0
 	go.uber.org/zap v1.23.0
 )
 
