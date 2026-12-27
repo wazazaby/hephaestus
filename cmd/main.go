@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/vrischmann/envconfig"
+	"github.com/wazazaby/ashcam-go"
+	"go.uber.org/zap"
+)
+
+func main() {
+	logger, _ := zap.NewProduction()
+	defer logger.Sync()
+
+	var conf struct {
+		Token string
+		// GuildID scopes the slash commands to one server, where they show up
+		// instantly. Without it they are registered globally.
+		GuildID string `envconfig:"optional"`
+	}
+	if err := envconfig.InitWithPrefix(&conf, "HEPHAESTUS"); err != nil {
+		logger.Fatal("unable to parse config", zap.Error(err))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	b := &bot{
+		logger:        logger,
+		client:        ashcam.NewClient(ashcam.WithHTTPClient(httpClient)),
+		alertChannels: map[string]string{},
+	}
+
+	snap, err := load(ctx, b.client)
+	for err != nil {
+		logger.Warn("unable to load volcanoes, retrying", zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+		snap, err = load(ctx, b.client)
+	}
+	b.current.Store(snap)
+	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
+
+	if saved, err := os.ReadFile(alertsFile); err == nil {
+		if err := json.Unmarshal(saved, &b.alertChannels); err != nil {
+			logger.Fatal("unable to parse alerts file", zap.Error(err))
+		}
+	}
+
+	session, _ := discordgo.New("Bot " + conf.Token)
+	// Slash commands are delivered whatever the intents.
+	session.Identify.Intents = discordgo.IntentsNone
+	session.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
+		b.handle(ctx, s, i)
+	})
+
+	if err := session.Open(); err != nil {
+		logger.Fatal("unable to open connection", zap.Error(err))
+	}
+	defer session.Close()
+
+	if _, err := session.ApplicationCommandBulkOverwrite(session.State.User.ID, conf.GuildID, commands); err != nil {
+		logger.Fatal("unable to register commands", zap.Error(err))
+	}
+	logger.Info("hephaestus is up and running", zap.String("user", session.State.User.Username))
+
+	go b.watch(ctx, session)
+
+	<-ctx.Done()
+	logger.Info("received close signal, stopping")
+}

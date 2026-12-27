@@ -24,7 +24,7 @@ add a bot to it, and invite it to your server with the `bot` and `applications.c
 
 Then:
 
-    HEPHAESTUS_TOKEN=<bot token> HEPHAESTUS_GUILD_ID=<server id> go run .
+    HEPHAESTUS_TOKEN=<bot token> HEPHAESTUS_GUILD_ID=<server id> go run ./cmd
 
 `HEPHAESTUS_GUILD_ID` is optional. With it the commands show up instantly in that server, without it
 they are registered globally.
