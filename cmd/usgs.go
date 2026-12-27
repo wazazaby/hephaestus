@@ -42,10 +42,26 @@ type volcanoInfo struct {
 	ImageURL    string  `json:"volcano_image_url"`
 	Threat      string  `json:"nvews_threat"`
 	Elevation   float64 `json:"elevation_meters"`
+	Latitude    float64 `json:"latitude"`
+	Longitude   float64 `json:"longitude"`
+}
+
+// facts never change, so each volcano is only asked for once.
+func facts(ctx context.Context, v volcano) (volcanoInfo, error) {
+	if cached, ok := infos.Load(v.VNum); ok {
+		return cached.(volcanoInfo), nil
+	}
+	info, err := getJSON[volcanoInfo](ctx, hansURL+"/getVolcano/"+v.VNum)
+	if err != nil {
+		return info, err
+	}
+	infos.Store(v.VNum, info)
+	return info, nil
 }
 
 type snapshot struct {
 	volcanoes []volcano
+	catalog   []ashcam.Webcam
 	// webcams holds the webcams with an image from the last 24 hours, keyed by
 	// volcano number, daytime and newest images first.
 	webcams map[string][]ashcam.Webcam
@@ -56,7 +72,7 @@ type snapshot struct {
 // usable reports whether a command has something to show for a volcano.
 func (s *snapshot) usable(command string, v volcano) bool {
 	switch command {
-	case "webcam", "timelapse":
+	case "webcam", "timelapse", "follow":
 		return len(s.webcams[v.VNum]) > 0
 	case "compare":
 		return slices.ContainsFunc(s.webcams[v.VNum], hasClearImage)
@@ -147,5 +163,5 @@ func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
 		webcams[v.VNum] = fresh
 	}
 
-	return &snapshot{volcanoes: volcanoes, webcams: webcams, names: names}, nil
+	return &snapshot{volcanoes: volcanoes, catalog: catalog, webcams: webcams, names: names}, nil
 }

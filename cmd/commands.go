@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -35,6 +37,37 @@ var commands = []*discordgo.ApplicationCommand{
 	{Name: "activity", Description: "Webcam images recently flagged as showing volcanic activity"},
 	{Name: "random", Description: "A random volcano"},
 	{
+		Name:        "nearby",
+		Description: "Webcams around a volcano, nearest first",
+		Options: append(slices.Clone(nameOption), &discordgo.ApplicationCommandOption{
+			Type:        discordgo.ApplicationCommandOptionInteger,
+			Name:        "radius",
+			Description: "How far to look, in km (100 by default)",
+			MinValue:    new(1.0),
+			MaxValue:    500,
+		}),
+	},
+	{
+		Name:                     "follow",
+		Description:              "Post the new daytime webcam images of a volcano in this channel, or stop when no volcano is given",
+		DefaultMemberPermissions: new(int64(discordgo.PermissionManageGuild)),
+		Options: []*discordgo.ApplicationCommandOption{
+			{
+				Type:         discordgo.ApplicationCommandOptionString,
+				Name:         "name",
+				Description:  "Volcano name",
+				Autocomplete: true,
+			},
+			{
+				Type:        discordgo.ApplicationCommandOptionInteger,
+				Name:        "every",
+				Description: "Minutes to leave between two images (30 by default)",
+				MinValue:    new(5.0),
+				MaxValue:    1440,
+			},
+		},
+	},
+	{
 		Name:                     "alerts",
 		Description:              "Post alert level changes in a channel, or stop posting them when no channel is given",
 		DefaultMemberPermissions: new(int64(discordgo.PermissionManageGuild)),
@@ -47,8 +80,18 @@ var commands = []*discordgo.ApplicationCommand{
 	},
 }
 
-// alertsFile keeps the channels subscribed with /alerts across restarts.
-const alertsFile = "alerts.json"
+// alertsFile and followsFile keep what /alerts and /follow set up across restarts.
+const (
+	alertsFile  = "alerts.json"
+	followsFile = "follows.json"
+)
+
+// follow is a webcam whose new images are posted in a channel.
+type follow struct {
+	Webcam  string `json:"webcam"`
+	Name    string `json:"name"`
+	Minutes int64  `json:"minutes"`
+}
 
 type bot struct {
 	logger  *zap.Logger
@@ -58,6 +101,19 @@ type bot struct {
 	alertsMu sync.Mutex
 	// alertChannels maps a server to the channel its alerts are posted in.
 	alertChannels map[string]string
+
+	followsMu sync.Mutex
+	// follows maps a channel to the webcam followed in it, stops to what ends it.
+	follows map[string]follow
+	stops   map[string]context.CancelFunc
+}
+
+func option(data discordgo.ApplicationCommandInteractionData, name string) (*discordgo.ApplicationCommandInteractionDataOption, bool) {
+	idx := slices.IndexFunc(data.Options, func(o *discordgo.ApplicationCommandInteractionDataOption) bool { return o.Name == name })
+	if idx < 0 {
+		return nil, false
+	}
+	return data.Options[idx], true
 }
 
 // reply is what a command answers with: a text, or embeds that can point at
@@ -74,7 +130,9 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	data := i.ApplicationCommandData()
 
 	if i.Type == discordgo.InteractionApplicationCommandAutocomplete {
-		query := strings.ToLower(data.Options[0].StringValue())
+		// The name is the only option with an autocomplete.
+		name, _ := option(data, "name")
+		query := strings.ToLower(name.StringValue())
 		var choices []*discordgo.ApplicationCommandOptionChoice
 		for _, v := range snap.volcanoes {
 			if len(choices) < 25 && strings.Contains(strings.ToLower(v.Name), query) && snap.usable(data.Name, v) {
@@ -96,9 +154,6 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-
 	r, err := b.answer(ctx, s, i, snap)
 	if err != nil {
 		b.logger.Error("unable to answer command", zap.String("command", data.Name), zap.Error(err))
@@ -117,18 +172,25 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 
 func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot) (reply, error) {
 	data := i.ApplicationCommandData()
+	// A follow outlives the command that starts it, so it gets the bot's context.
+	botCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 
-	switch data.Name {
-	case "status":
+	name, named := option(data, "name")
+	switch {
+	case data.Name == "status":
 		return reply{embeds: []*discordgo.MessageEmbed{statusEmbed(snap)}}, nil
-	case "activity":
+	case data.Name == "activity":
 		embeds, err := activityEmbeds(ctx, b.client, snap)
 		if err == nil && len(embeds) == 0 {
 			return reply{content: "USGS flagged no image as volcanic activity in the last 30 days."}, nil
 		}
 		return reply{embeds: embeds}, err
-	case "alerts":
+	case data.Name == "alerts":
 		return reply{content: b.subscribe(s, i.GuildID, data.Options)}, nil
+	case data.Name == "follow" && !named:
+		return reply{content: b.setFollow(botCtx, s, i, nil, 0)}, nil
 	}
 
 	// Every other command is about one volcano.
@@ -141,7 +203,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	} else {
 		// The value is a volcano number when picked from the autocomplete,
 		// whatever the user typed otherwise.
-		query := data.Options[0].StringValue()
+		query := name.StringValue()
 		idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool {
 			return v.VNum == query || strings.EqualFold(v.Name, query)
 		})
@@ -179,6 +241,26 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	case "notice":
 		embed, err := noticeEmbed(ctx, v)
 		return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
+	case "nearby":
+		info, err := facts(ctx, v)
+		if err != nil {
+			return reply{}, err
+		}
+		radius := 100.0
+		if o, ok := option(data, "radius"); ok {
+			radius = float64(o.IntValue())
+		}
+		near := ashcam.Near(snap.catalog, info.Latitude, info.Longitude, radius)
+		if len(near) == 0 {
+			return reply{content: fmt.Sprintf("USGS has no located webcam within %.0f km of %s.", radius, v.Name)}, nil
+		}
+		return reply{embeds: []*discordgo.MessageEmbed{nearbyEmbed(v, info, near, radius, color)}}, nil
+	case "follow":
+		minutes := int64(30)
+		if o, ok := option(data, "every"); ok {
+			minutes = o.IntValue()
+		}
+		return reply{content: b.setFollow(botCtx, s, i, &cams[0], minutes)}, nil
 	}
 	embed, err := volcanoEmbed(ctx, snap, v)
 	return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
@@ -211,6 +293,72 @@ func (b *bot) subscribe(s *discordgo.Session, guild string, options []*discordgo
 		b.logger.Error("unable to save alerts file", zap.Error(err))
 	}
 	return content
+}
+
+// setFollow makes the channel of a command follow a webcam, or stop following
+// when there is none, and returns what to tell the user.
+func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, w *ashcam.Webcam, minutes int64) string {
+	if i.GuildID == "" {
+		return "Following only works in a server."
+	}
+	channel := i.ChannelID
+
+	b.followsMu.Lock()
+	defer b.followsMu.Unlock()
+	if stop, ok := b.stops[channel]; ok {
+		stop()
+		delete(b.stops, channel)
+		delete(b.follows, channel)
+	}
+	content := "No webcam is followed in this channel anymore."
+	if w != nil {
+		// Posting right away proves the bot can write there.
+		if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(w.Name, w.NewestImage)); err != nil {
+			content = "I can't post in this channel, give me access to it first."
+		} else {
+			f := follow{Webcam: w.Code, Name: w.Name, Minutes: minutes}
+			b.follows[channel] = f
+			b.startFollow(ctx, s, channel, f)
+			content = fmt.Sprintf("Following **%s** here: its new daytime images, %d minutes apart at least. `/follow` alone stops it.", w.Name, minutes)
+		}
+	}
+
+	saved, _ := json.Marshal(b.follows)
+	if err := os.WriteFile(followsFile, saved, 0o600); err != nil {
+		b.logger.Error("unable to save follows file", zap.Error(err))
+	}
+	return content
+}
+
+// startFollow posts the new images of a webcam in a channel until its entry
+// in b.stops is called. followsMu must be held.
+func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel string, f follow) {
+	ctx, b.stops[channel] = context.WithCancel(ctx)
+	go func() {
+		var posted time.Time
+		// A watch ends when its first check fails, it is then started again.
+		for ctx.Err() == nil {
+			for img, err := range b.client.Watch(ctx, f.Webcam, time.Minute) {
+				if err != nil {
+					b.logger.Warn("unable to check followed webcam", zap.String("webcam", f.Webcam), zap.Error(err))
+					continue
+				}
+				// Night images are mostly black.
+				if time.Since(posted) < time.Duration(f.Minutes)*time.Minute || cmp.Or(img.TimeOfDay, img.Sun.TimeOfDay()) == ashcam.Night {
+					continue
+				}
+				if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img)); err != nil {
+					b.logger.Error("unable to post followed image", zap.String("channel", channel), zap.Error(err))
+					continue
+				}
+				posted = time.Now()
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+			}
+		}
+	}()
 }
 
 // watch reloads the volcanoes every 5 minutes and posts the alert level

@@ -29,17 +29,9 @@ func colorOf(code string) (int, string) {
 }
 
 func volcanoEmbed(ctx context.Context, snap *snapshot, v volcano) (*discordgo.MessageEmbed, error) {
-	// The facts never change, so each volcano is only asked for once.
-	var info volcanoInfo
-	if cached, ok := infos.Load(v.VNum); ok {
-		info = cached.(volcanoInfo)
-	} else {
-		var err error
-		info, err = getJSON[volcanoInfo](ctx, hansURL+"/getVolcano/"+v.VNum)
-		if err != nil {
-			return nil, err
-		}
-		infos.Store(v.VNum, info)
+	info, err := facts(ctx, v)
+	if err != nil {
+		return nil, err
 	}
 
 	color, emoji := colorOf(v.ColorCode)
@@ -176,6 +168,53 @@ func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 		})
 	}
 	return embeds
+}
+
+// nearbyEmbed lists the webcams around a volcano, nearest first, whatever the
+// volcano they look at.
+func nearbyEmbed(v volcano, info volcanoInfo, near []ashcam.Webcam, radius float64, color int) *discordgo.MessageEmbed {
+	embed := &discordgo.MessageEmbed{
+		Title: fmt.Sprintf("Webcams within %.0f km of %s", radius, v.Name),
+		URL:   info.URL,
+		Color: color,
+	}
+
+	const maxLines = 15
+	var lines []string
+	for _, w := range near[:min(len(near), maxLines)] {
+		line := "**" + w.Name + "**"
+		if link := cmp.Or(w.ExternalURL, w.CurrentImageURL); link != "" {
+			// Square brackets in a name would end the link text early.
+			line = fmt.Sprintf("**[%s](%s)**", strings.NewReplacer("[", "(", "]", ")").Replace(w.Name), link)
+		}
+		line += fmt.Sprintf(", %.0f km", w.DistanceTo(info.Latitude, info.Longitude))
+		if w.LastImage.IsZero() {
+			line += ", no image"
+		} else {
+			line += fmt.Sprintf(", last image <t:%d:R>", w.LastImage.Unix())
+		}
+		lines = append(lines, line)
+
+		if embed.Image == nil && time.Since(w.NewestImage.Time) < 24*time.Hour {
+			embed.Image = &discordgo.MessageEmbedImage{URL: w.NewestImage.URL}
+			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + w.Name}
+			embed.Timestamp = w.NewestImage.Time.Format(time.RFC3339)
+		}
+	}
+	if more := len(near) - maxLines; more > 0 {
+		lines = append(lines, fmt.Sprintf("\nand %d more.", more))
+	}
+	embed.Description = strings.Join(lines, "\n")
+	return embed
+}
+
+func followEmbed(name string, img ashcam.Image) *discordgo.MessageEmbed {
+	return &discordgo.MessageEmbed{
+		Title:     name,
+		Color:     0x3498db,
+		Image:     &discordgo.MessageEmbedImage{URL: img.URL},
+		Timestamp: img.Time.Format(time.RFC3339),
+	}
 }
 
 func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {

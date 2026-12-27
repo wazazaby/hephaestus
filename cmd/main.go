@@ -37,6 +37,8 @@ func main() {
 		// ashcam-go retries by itself, so it gets the transport without the retry.
 		client:        ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: usgsTransport})),
 		alertChannels: map[string]string{},
+		follows:       map[string]follow{},
+		stops:         map[string]context.CancelFunc{},
 	}
 
 	snap, err := load(ctx, b.client)
@@ -58,6 +60,12 @@ func main() {
 		}
 	}
 
+	if saved, err := os.ReadFile(followsFile); err == nil {
+		if err := json.Unmarshal(saved, &b.follows); err != nil {
+			logger.Fatal("unable to parse follows file", zap.Error(err))
+		}
+	}
+
 	session, _ := discordgo.New("Bot " + conf.Token)
 	// Slash commands are delivered whatever the intents.
 	session.Identify.Intents = discordgo.IntentsNone
@@ -76,6 +84,11 @@ func main() {
 	logger.Info("hephaestus is up and running", zap.String("user", session.State.User.Username))
 
 	go b.watch(ctx, session)
+	b.followsMu.Lock()
+	for channel, f := range b.follows {
+		b.startFollow(ctx, session, channel, f)
+	}
+	b.followsMu.Unlock()
 
 	<-ctx.Done()
 	logger.Info("received close signal, stopping")

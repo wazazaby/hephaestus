@@ -11,9 +11,13 @@ A Discord bot about volcanoes. Webcam images come from the USGS Ashcam API throu
 - `/status` volcanoes above the normal alert level
 - `/activity` images USGS flagged as volcanic activity in the last 30 days
 - `/random` a random volcano
+- `/nearby name` the webcams around a volcano, nearest first, `radius` sets how far in km
+- `/follow name` posts the new daytime webcam images of a volcano in the channel, `every` sets the
+  minutes between two of them, `/follow` alone stops it (needs Manage Server)
 - `/alerts channel` posts alert level changes in a channel, `/alerts` alone stops them (needs Manage Server)
 
-The channels subscribed with `/alerts` are saved in `alerts.json`, next to where the bot runs.
+The channels set up with `/alerts` and `/follow` are saved in `alerts.json` and `follows.json`, next
+to where the bot runs.
 
 ## Running
 
