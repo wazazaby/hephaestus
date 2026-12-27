@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"html"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"github.com/wazazaby/ashcam-go"
 )
 
 func colorOf(code string) (int, string) {
@@ -160,4 +162,55 @@ func noticeEmbed(ctx context.Context, v volcano) (*discordgo.MessageEmbed, error
 		Footer:      &discordgo.MessageEmbedFooter{Text: notice.Title},
 		Timestamp:   time.Unix(v.SentUnix, 0).Format(time.RFC3339),
 	}, nil
+}
+
+func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {
+	var embeds []*discordgo.MessageEmbed
+	for _, w := range cams[:min(len(cams), 4)] {
+		embeds = append(embeds, &discordgo.MessageEmbed{
+			Title:     w.Name,
+			URL:       w.ExternalURL,
+			Color:     color,
+			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
+			Timestamp: w.NewestImage.Date.Format(time.RFC3339),
+		})
+	}
+	return embeds
+}
+
+func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {
+	return []*discordgo.MessageEmbed{
+		{
+			Title: w.Name + ", on a clear day",
+			Color: color,
+			Image: &discordgo.MessageEmbedImage{URL: w.ClearImageURL},
+		},
+		{
+			Title:     w.Name + ", now",
+			Color:     color,
+			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
+			Timestamp: w.NewestImage.Date.Format(time.RFC3339),
+		},
+	}
+}
+
+// activityEmbeds shows the newest images USGS flagged as volcanic activity in
+// the last 30 days.
+func activityEmbeds(ctx context.Context, client *ashcam.Client, snap *snapshot) ([]*discordgo.MessageEmbed, error) {
+	res, err := client.GetInterestingImages(ctx, 30)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get interesting images, err: %w", err)
+	}
+	slices.SortFunc(res.Images, func(a, b ashcam.Image) int { return cmp.Compare(b.Timestamp, a.Timestamp) })
+
+	var embeds []*discordgo.MessageEmbed
+	for _, img := range res.Images[:min(len(res.Images), 4)] {
+		embeds = append(embeds, &discordgo.MessageEmbed{
+			Title:     cmp.Or(snap.names[img.WebcamCode], img.WebcamCode),
+			Color:     0xe74c3c,
+			Image:     &discordgo.MessageEmbedImage{URL: img.URL},
+			Timestamp: img.Date.Format(time.RFC3339),
+		})
+	}
+	return embeds, nil
 }

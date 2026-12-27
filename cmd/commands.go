@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -62,6 +60,14 @@ type bot struct {
 	alertChannels map[string]string
 }
 
+// reply is what a command answers with: a text, or embeds that can point at
+// attached files.
+type reply struct {
+	content string
+	embeds  []*discordgo.MessageEmbed
+	files   []*discordgo.File
+}
+
 // handle answers a slash command, or the autocomplete of its volcano name.
 func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
 	snap := b.current.Load()
@@ -93,139 +99,118 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	var v volcano
+	r, err := b.answer(ctx, s, i, snap)
+	if err != nil {
+		b.logger.Error("unable to answer command", zap.String("command", data.Name), zap.Error(err))
+		r = reply{content: "USGS is not answering right now, try again in a bit."}
+	}
+	edit := discordgo.WebhookEdit{Files: r.files}
+	if r.content != "" {
+		edit.Content = &r.content
+	} else {
+		edit.Embeds = &r.embeds
+	}
+	if _, err := s.InteractionResponseEdit(i.Interaction, &edit); err != nil {
+		b.logger.Error("unable to respond to interaction", zap.String("command", data.Name), zap.Error(err))
+	}
+}
+
+func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot) (reply, error) {
+	data := i.ApplicationCommandData()
+
 	switch data.Name {
-	case "status", "activity", "alerts":
-	case "random":
+	case "status":
+		return reply{embeds: []*discordgo.MessageEmbed{statusEmbed(snap)}}, nil
+	case "activity":
+		embeds, err := activityEmbeds(ctx, b.client, snap)
+		if err == nil && len(embeds) == 0 {
+			return reply{content: "USGS flagged no image as volcanic activity in the last 30 days."}, nil
+		}
+		return reply{embeds: embeds}, err
+	case "alerts":
+		return reply{content: b.subscribe(s, i.GuildID, data.Options)}, nil
+	}
+
+	// Every other command is about one volcano.
+	var v volcano
+	if data.Name == "random" {
 		withWebcams := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool {
 			return len(snap.webcams[v.VNum]) == 0
 		})
 		v = withWebcams[rand.IntN(len(withWebcams))]
-	default:
+	} else {
 		// The value is a volcano number when picked from the autocomplete,
 		// whatever the user typed otherwise.
 		query := data.Options[0].StringValue()
 		idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool {
 			return v.VNum == query || strings.EqualFold(v.Name, query)
 		})
-		if idx >= 0 {
-			v = snap.volcanoes[idx]
+		if idx < 0 {
+			return reply{content: "I don't know that volcano, pick one from the suggestions."}, nil
 		}
+		v = snap.volcanoes[idx]
+	}
+	if !snap.usable(data.Name, v) {
+		return reply{content: "I have nothing to show for " + v.Name + " here, the suggestions only list the volcanoes that work."}, nil
 	}
 	color, _ := colorOf(v.ColorCode)
 	cams := snap.webcams[v.VNum]
 
-	var (
-		content string
-		embeds  []*discordgo.MessageEmbed
-		files   []*discordgo.File
-		err     error
-	)
-	switch {
-	case data.Name == "status":
-		embeds = append(embeds, statusEmbed(snap))
-	case data.Name == "activity":
-		var res ashcam.ImagesResponse
-		res, err = b.client.GetInterestingImages(ctx, 30)
-		slices.SortFunc(res.Images, func(a, b ashcam.Image) int { return cmp.Compare(b.Timestamp, a.Timestamp) })
-		for _, img := range res.Images[:min(len(res.Images), 4)] {
-			embeds = append(embeds, &discordgo.MessageEmbed{
-				Title:     cmp.Or(snap.names[img.WebcamCode], img.WebcamCode),
-				Color:     0xe74c3c,
-				Image:     &discordgo.MessageEmbedImage{URL: img.URL},
-				Timestamp: img.Date.Format(time.RFC3339),
-			})
+	switch data.Name {
+	case "webcam":
+		return reply{embeds: webcamEmbeds(cams, color)}, nil
+	case "compare":
+		return reply{embeds: compareEmbeds(cams[slices.IndexFunc(cams, hasClearImage)], color)}, nil
+	case "timelapse":
+		animation, err := timelapse(ctx, b.client, cams[0])
+		if err != nil {
+			return reply{}, err
 		}
-		if err == nil && len(embeds) == 0 {
-			content = "USGS flagged no image as volcanic activity in the last 30 days."
-		}
-	case data.Name == "alerts" && i.GuildID == "":
-		content = "Alerts only work in a server."
-	case data.Name == "alerts":
-		b.alertsMu.Lock()
-		if len(data.Options) == 0 {
-			delete(b.alertChannels, i.GuildID)
-			content = "Alert level changes are no longer posted in this server."
-		} else {
-			channel := data.Options[0].ChannelValue(nil).ID
-			// Posting right away proves the bot can write there.
-			if _, err := s.ChannelMessageSend(channel, "🌋 Volcano alert level changes will be posted here."); err != nil {
-				content = "I can't post in <#" + channel + ">, give me access to it first."
-			} else {
-				b.alertChannels[i.GuildID] = channel
-				content = "Alert level changes will be posted in <#" + channel + ">."
-			}
-		}
-		saved, _ := json.Marshal(b.alertChannels)
-		b.alertsMu.Unlock()
-		if err := os.WriteFile(alertsFile, saved, 0o600); err != nil {
-			b.logger.Error("unable to save alerts file", zap.Error(err))
-		}
-	case v.VNum == "":
-		content = "I don't know that volcano, pick one from the suggestions."
-	case !snap.usable(data.Name, v):
-		content = "I have nothing to show for " + v.Name + " here, the suggestions only list the volcanoes that work."
-	case data.Name == "webcam":
-		for _, w := range cams[:min(len(cams), 4)] {
-			embeds = append(embeds, &discordgo.MessageEmbed{
-				Title:     w.Name,
-				URL:       w.ExternalURL,
-				Color:     color,
-				Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-				Timestamp: w.NewestImage.Date.Format(time.RFC3339),
-			})
-		}
-	case data.Name == "compare":
-		w := cams[slices.IndexFunc(cams, hasClearImage)]
-		embeds = append(embeds,
-			&discordgo.MessageEmbed{
-				Title: w.Name + ", on a clear day",
-				Color: color,
-				Image: &discordgo.MessageEmbedImage{URL: w.ClearImageURL},
-			},
-			&discordgo.MessageEmbed{
-				Title:     w.Name + ", now",
-				Color:     color,
-				Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-				Timestamp: w.NewestImage.Date.Format(time.RFC3339),
-			},
-		)
-	case data.Name == "timelapse":
-		var animation *bytes.Buffer
-		animation, err = timelapse(ctx, b.client, cams[0])
-		if err == nil {
-			files = append(files, &discordgo.File{Name: "timelapse.gif", ContentType: "image/gif", Reader: animation})
-			embeds = append(embeds, &discordgo.MessageEmbed{
+		return reply{
+			files: []*discordgo.File{{Name: "timelapse.gif", ContentType: "image/gif", Reader: animation}},
+			embeds: []*discordgo.MessageEmbed{{
 				Title:       cams[0].Name,
 				URL:         cams[0].ExternalURL,
 				Description: "The last 24 hours.",
 				Color:       color,
 				Image:       &discordgo.MessageEmbedImage{URL: "attachment://timelapse.gif"},
-			})
-		}
-	case data.Name == "notice":
-		var embed *discordgo.MessageEmbed
-		embed, err = noticeEmbed(ctx, v)
-		embeds = append(embeds, embed)
-	default:
-		var embed *discordgo.MessageEmbed
-		embed, err = volcanoEmbed(ctx, snap, v)
-		embeds = append(embeds, embed)
+			}},
+		}, nil
+	case "notice":
+		embed, err := noticeEmbed(ctx, v)
+		return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
+	}
+	embed, err := volcanoEmbed(ctx, snap, v)
+	return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
+}
+
+// subscribe points the alerts of a server at a channel, or stops them when no
+// channel is given, and returns what to tell the user.
+func (b *bot) subscribe(s *discordgo.Session, guild string, options []*discordgo.ApplicationCommandInteractionDataOption) string {
+	if guild == "" {
+		return "Alerts only work in a server."
 	}
 
-	edit := discordgo.WebhookEdit{Files: files}
-	switch {
-	case err != nil:
-		b.logger.Error("unable to answer command", zap.String("command", data.Name), zap.String("volcano", v.Name), zap.Error(err))
-		edit.Content = new("USGS is not answering right now, try again in a bit.")
-	case content != "":
-		edit.Content = &content
-	default:
-		edit.Embeds = &embeds
+	b.alertsMu.Lock()
+	defer b.alertsMu.Unlock()
+	content := "Alert level changes are no longer posted in this server."
+	if len(options) == 0 {
+		delete(b.alertChannels, guild)
+	} else {
+		channel := options[0].ChannelValue(nil).ID
+		// Posting right away proves the bot can write there.
+		if _, err := s.ChannelMessageSend(channel, "🌋 Volcano alert level changes will be posted here."); err != nil {
+			return "I can't post in <#" + channel + ">, give me access to it first."
+		}
+		b.alertChannels[guild] = channel
+		content = "Alert level changes will be posted in <#" + channel + ">."
 	}
-	if _, err := s.InteractionResponseEdit(i.Interaction, &edit); err != nil {
-		b.logger.Error("unable to respond to interaction", zap.String("command", data.Name), zap.Error(err))
+
+	saved, _ := json.Marshal(b.alertChannels)
+	if err := os.WriteFile(alertsFile, saved, 0o600); err != nil {
+		b.logger.Error("unable to save alerts file", zap.Error(err))
 	}
+	return content
 }
 
 // watch reloads the volcanoes every 5 minutes and posts the alert level
