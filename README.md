@@ -48,7 +48,7 @@ Create an application on the [Discord developer portal](https://discord.com/deve
 
     https://discord.com/oauth2/authorize?client_id=<application id>&scope=bot+applications.commands
 
-Then, with Go 1.26+:
+Then, with Go 1.27+:
 
     HEPHAESTUS_TOKEN=<bot token> HEPHAESTUS_GUILD_ID=<server id> go run ./cmd
 
