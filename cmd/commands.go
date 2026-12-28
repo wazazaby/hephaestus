@@ -217,7 +217,18 @@ func (b *bot) save(file string, v any) {
 // click on a button or a menu.
 func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
 	snap := b.current.Load()
+	// A command comes from a member in a server, from a user in a direct message.
+	user := i.User
+	if i.Member != nil {
+		user = i.Member.User
+	}
+	who := []zap.Field{
+		zap.String("user_id", user.ID), zap.String("user", user.Username),
+		zap.String("guild_id", i.GuildID), zap.String("channel_id", i.ChannelID),
+	}
 	if i.Type == discordgo.InteractionMessageComponent {
+		clicked := i.MessageComponentData()
+		b.logger.Info("component clicked", append(who, zap.String("component", clicked.CustomID), zap.Strings("values", clicked.Values))...)
 		b.click(s, i, snap)
 		return
 	}
@@ -248,10 +259,18 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		return
 	}
 
+	start := time.Now()
 	r, err := b.answer(ctx, s, i, snap)
+	options := make(map[string]any, len(data.Options))
+	for _, o := range data.Options {
+		options[o.Name] = o.Value
+	}
+	used := append(who, zap.String("command", data.Name), zap.Any("options", options), zap.Duration("took", time.Since(start)))
 	if err != nil {
-		b.logger.Error("unable to answer command", zap.String("command", data.Name), zap.Error(err))
+		b.logger.Error("unable to answer command", append(used, zap.Error(err))...)
 		r = reply{content: "USGS is not answering right now, try again in a bit."}
+	} else {
+		b.logger.Info("command answered", used...)
 	}
 	edit := discordgo.WebhookEdit{Files: r.files}
 	if r.content != "" {
