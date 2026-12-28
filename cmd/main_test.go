@@ -13,6 +13,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -24,7 +25,6 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/wazazaby/ashcam-go"
-	"go.uber.org/zap"
 )
 
 const hour, day = 3600, 24 * 3600
@@ -212,7 +212,7 @@ func TestCommands(t *testing.T) {
 	t.Chdir(t.TempDir())
 	ctx, unix := t.Context(), time.Now().Unix()
 	b := &bot{
-		logger:        zap.NewNop(),
+		logger:        slog.New(slog.DiscardHandler),
 		client:        usgs(t, unix),
 		alertChannels: map[string]string{"server": "alerts", "other": "nope"},
 		digests:       map[string]digest{"server": {Channel: "digest", Hour: 8}},

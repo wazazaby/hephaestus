@@ -71,4 +71,4 @@ The bot writes JSON files where it runs, `/data` in the image:
 
 ## Logs
 
-JSON on stderr. Each command logs `command answered` or `unable to answer command` with `command`, `options`, `user`, `user_id`, `guild_id`, `channel_id` and `took`. Each button or menu click logs `component clicked`.
+JSON on stderr. Each command logs `command answered` or `unable to answer command` with `command`, `options`, `user`, `user_id`, `guild_id`, `channel_id` and `took` (nanoseconds). Each button or menu click logs `component clicked`.

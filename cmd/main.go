@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,12 +13,10 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/vrischmann/envconfig"
 	"github.com/wazazaby/ashcam-go"
-	"go.uber.org/zap"
 )
 
 func main() {
-	logger, _ := zap.NewProduction()
-	defer logger.Sync()
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
 	var conf struct {
 		Token string
@@ -26,7 +25,8 @@ func main() {
 		GuildID string `envconfig:"optional"`
 	}
 	if err := envconfig.InitWithPrefix(&conf, "HEPHAESTUS"); err != nil {
-		logger.Fatal("unable to parse config", zap.Error(err))
+		logger.Error("unable to parse config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -46,22 +46,23 @@ func main() {
 
 	snap, err := load(ctx, b.client, nil)
 	for err != nil {
-		logger.Warn("unable to load volcanoes, retrying", zap.Error(err))
+		logger.Warn("unable to load volcanoes, retrying", "error", err)
 		select {
 		case <-ctx.Done():
-			logger.Info("stopping before the volcanoes loaded", zap.NamedError("cause", context.Cause(ctx)))
+			logger.Info("stopping before the volcanoes loaded", "cause", context.Cause(ctx))
 			return
 		case <-time.After(10 * time.Second):
 		}
 		snap, err = load(ctx, b.client, nil)
 	}
 	b.current.Store(snap)
-	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
+	logger.Info("loaded volcanoes", "volcanoes", len(snap.volcanoes), "with_webcams", len(snap.webcams))
 
 	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests, scoresFile: &b.scores, daylitFile: &b.daylit} {
 		if saved, err := os.ReadFile(file); err == nil {
 			if err := json.Unmarshal(saved, into); err != nil {
-				logger.Fatal("unable to parse saved file", zap.String("file", file), zap.Error(err))
+				logger.Error("unable to parse saved file", "file", file, "error", err)
+				os.Exit(1)
 			}
 		}
 	}
@@ -74,14 +75,16 @@ func main() {
 	})
 
 	if err := session.Open(); err != nil {
-		logger.Fatal("unable to open connection", zap.Error(err))
+		logger.Error("unable to open connection", "error", err)
+		os.Exit(1)
 	}
 	defer session.Close()
 
 	if _, err := session.ApplicationCommandBulkOverwrite(session.State.User.ID, conf.GuildID, commands, discordgo.WithContext(ctx)); err != nil {
-		logger.Fatal("unable to register commands", zap.Error(err))
+		logger.Error("unable to register commands", "error", err)
+		os.Exit(1)
 	}
-	logger.Info("hephaestus is up and running", zap.String("user", session.State.User.Username))
+	logger.Info("hephaestus is up and running", "user", session.State.User.Username)
 
 	go b.watch(ctx, session)
 	go b.postDigests(ctx, session)
@@ -92,5 +95,5 @@ func main() {
 	b.mu.Unlock()
 
 	<-ctx.Done()
-	logger.Info("stopping", zap.NamedError("cause", context.Cause(ctx)))
+	logger.Info("stopping", "cause", context.Cause(ctx))
 }
