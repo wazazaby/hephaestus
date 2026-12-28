@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/jpeg"
 	"maps"
@@ -181,7 +182,7 @@ type bot struct {
 	digests       map[string]digest
 	// follows maps a channel to the webcam followed in it, stops to what ends it.
 	follows map[string]follow
-	stops   map[string]context.CancelFunc
+	stops   map[string]context.CancelCauseFunc
 	// scores maps a server to the quiz score of its members.
 	scores map[string]map[string]score
 	// daylit maps a webcam to its clearest image of the day, found when newest
@@ -242,7 +243,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	if i.Type == discordgo.InteractionMessageComponent {
 		clicked := i.MessageComponentData()
 		b.logger.Info("component clicked", append(who, zap.String("component", clicked.CustomID), zap.Strings("values", clicked.Values))...)
-		b.click(s, i, snap, user, clicked)
+		b.click(ctx, s, i, snap, user, clicked)
 		return
 	}
 	data := i.ApplicationCommandData()
@@ -260,14 +261,14 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 			Type: discordgo.InteractionApplicationCommandAutocompleteResult,
 			Data: &discordgo.InteractionResponseData{Choices: choices},
-		})
+		}, discordgo.WithContext(ctx))
 		return
 	}
 
 	// USGS can be slower than the 3 seconds Discord gives us to answer.
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-	}); err != nil {
+	}, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to acknowledge interaction", zap.Error(err))
 		return
 	}
@@ -295,7 +296,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	if r.components != nil {
 		edit.Components = &r.components
 	}
-	if _, err := s.InteractionResponseEdit(i.Interaction, &edit); err != nil {
+	if _, err := s.InteractionResponseEdit(i.Interaction, &edit, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to respond to interaction", zap.String("command", data.Name), zap.Error(err))
 	}
 }
@@ -304,7 +305,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	data := i.ApplicationCommandData()
 	// A follow outlives the command that starts it, so it gets the bot's context.
 	botCtx := ctx
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeoutCause(ctx, 2*time.Minute, errors.New("the command took more than 2 minutes"))
 	defer cancel()
 
 	name, named := option(data, "name")
@@ -318,7 +319,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		}
 		return reply{embeds: embeds}, err
 	case data.Name == "alerts":
-		return reply{content: b.subscribe(s, i.GuildID, data.Options)}, nil
+		return reply{content: b.subscribe(ctx, s, i.GuildID, data.Options)}, nil
 	case data.Name == "follow" && !named:
 		return reply{content: b.setFollow(botCtx, s, i, nil, 0)}, nil
 	case data.Name == "digest":
@@ -583,7 +584,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
 func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.MessageEmbed) {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking for clear images took more than a minute"))
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, embed := range embeds {
@@ -605,7 +606,7 @@ func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.
 }
 
 // click answers a quiz button or the webcam menu of /webcams.
-func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot, user *discordgo.User, data discordgo.MessageComponentInteractionData) {
+func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot, user *discordgo.User, data discordgo.MessageComponentInteractionData) {
 	update := &discordgo.InteractionResponseData{Components: []discordgo.MessageComponent{}}
 
 	if kind, ids, _ := strings.Cut(data.CustomID, ":"); kind == "webcam" {
@@ -615,13 +616,13 @@ func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *
 		}
 		w := snap.catalog[idx]
 		// Looking for a clear image can take longer than Discord waits for an answer.
-		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}); err != nil {
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to acknowledge click", zap.String("component", data.CustomID), zap.Error(err))
 			return
 		}
 		embeds, menu := webcamEmbeds([]ashcam.Webcam{w}, 0x3498db), webcamMenu(snap.webcams[w.VNum], w.Code)
-		b.brighten(context.Background(), snap, embeds)
-		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}); err != nil {
+		b.brighten(ctx, snap, embeds)
+		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 		}
 		return
@@ -661,7 +662,7 @@ func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseUpdateMessage,
 		Data: update,
-	}); err != nil {
+	}, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 	}
 }
@@ -717,7 +718,7 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 		// Posting one right away proves the bot can write there.
 		embed := digestEmbed(snap, snap.notices)
 		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
-		if _, err := s.ChannelMessageSendEmbed(d.Channel, embed); err != nil {
+		if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
 			return "I can't post in <#" + d.Channel + ">, give me access to it first."
 		}
 		subscribed = true
@@ -737,7 +738,14 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 
 // postDigests posts the daily summary of each server at its hour.
 func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
-	for now := range time.Tick(time.Minute) {
+	tick := time.Tick(time.Minute)
+	for {
+		var now time.Time
+		select {
+		case <-ctx.Done():
+			return
+		case now = <-tick:
+		}
 		today := now.UTC().Format(time.DateOnly)
 		b.mu.Lock()
 		due := maps.Clone(b.digests)
@@ -751,7 +759,7 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 		embed := digestEmbed(snap, snap.notices)
 		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
 		for guild, d := range due {
-			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed); err != nil {
+			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
 				b.logger.Error("unable to post digest", zap.String("channel", d.Channel), zap.Error(err))
 			}
 			d.Day = today
@@ -788,7 +796,7 @@ func (b *bot) setup(guild string) string {
 
 // subscribe points the alerts of a server at a channel, or stops them when no
 // channel is given, and returns what to tell the user.
-func (b *bot) subscribe(s *discordgo.Session, guild string, options []*discordgo.ApplicationCommandInteractionDataOption) string {
+func (b *bot) subscribe(ctx context.Context, s *discordgo.Session, guild string, options []*discordgo.ApplicationCommandInteractionDataOption) string {
 	if guild == "" {
 		return "Alerts only work in a server."
 	}
@@ -801,7 +809,7 @@ func (b *bot) subscribe(s *discordgo.Session, guild string, options []*discordgo
 	} else {
 		channel := options[0].ChannelValue(nil).ID
 		// Posting right away proves the bot can write there.
-		if _, err := s.ChannelMessageSend(channel, "🌋 Volcano alert level changes will be posted here."); err != nil {
+		if _, err := s.ChannelMessageSend(channel, "🌋 Volcano alert level changes will be posted here.", discordgo.WithContext(ctx)); err != nil {
 			return "I can't post in <#" + channel + ">, give me access to it first."
 		}
 		b.alertChannels[guild] = channel
@@ -823,14 +831,14 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if stop, ok := b.stops[channel]; ok {
-		stop()
+		stop(errors.New("the follow was stopped or replaced"))
 		delete(b.stops, channel)
 		delete(b.follows, channel)
 	}
 	content := "No webcam is followed in this channel anymore."
 	if w != nil {
 		// Posting right away proves the bot can write there.
-		if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(w.Name, w.NewestImage)); err != nil {
+		if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(w.Name, w.NewestImage), discordgo.WithContext(ctx)); err != nil {
 			content = "I can't post in this channel, give me access to it first."
 		} else {
 			f := follow{Guild: i.GuildID, Webcam: w.Code, Name: w.Name, Minutes: minutes}
@@ -847,7 +855,7 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 // startFollow posts the new images of a webcam in a channel, as the snapshots
 // bring them, until its entry in b.stops is called. b.mu must be held.
 func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel string, f follow) {
-	ctx, b.stops[channel] = context.WithCancel(ctx)
+	ctx, b.stops[channel] = context.WithCancelCause(ctx)
 	newest := func() ashcam.Image {
 		snap := b.current.Load()
 		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == f.Webcam })
@@ -862,6 +870,7 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 		for {
 			select {
 			case <-ctx.Done():
+				b.logger.Info("stopped following", zap.String("channel", channel), zap.String("webcam", f.Webcam), zap.NamedError("cause", context.Cause(ctx)))
 				return
 			case <-time.After(time.Minute):
 			}
@@ -871,10 +880,13 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 			}
 			seen = img.ID
 			// Night images are black.
-			if b.look(ctx, img) == 0 {
+			lookCtx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking at a followed image took more than a minute"))
+			lit := b.look(lookCtx, img) > 0
+			cancel()
+			if !lit {
 				continue
 			}
-			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img)); err != nil {
+			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img), discordgo.WithContext(ctx)); err != nil {
 				b.logger.Error("unable to post followed image", zap.String("channel", channel), zap.Error(err))
 				continue
 			}
@@ -886,7 +898,12 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 // watch reloads the volcanoes every 5 minutes and posts the alert level
 // changes in the channels subscribed with /alerts.
 func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
-	for range time.Tick(5 * time.Minute) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Minute):
+		}
 		snap, err := load(ctx, b.client, b.current.Load())
 		if err != nil {
 			b.logger.Error("unable to refresh volcanoes", zap.Error(err))
@@ -901,7 +918,7 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 		for _, embed := range embeds {
 			b.logger.Info("alert level changed", zap.String("alert", embed.Title))
 			for _, channel := range channels {
-				if _, err := session.ChannelMessageSendEmbed(channel, embed); err != nil {
+				if _, err := session.ChannelMessageSendEmbed(channel, embed, discordgo.WithContext(ctx)); err != nil {
 					b.logger.Error("unable to post alert", zap.String("channel", channel), zap.Error(err))
 				}
 			}

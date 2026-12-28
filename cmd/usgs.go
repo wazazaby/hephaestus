@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -143,8 +144,8 @@ type retryTransport struct{ http.RoundTripper }
 
 func (t retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	res, err := t.RoundTripper.RoundTrip(req)
-	if err == nil && res.StatusCode < 500 {
-		return res, nil
+	if err == nil && res.StatusCode < 500 || req.Context().Err() != nil {
+		return res, err
 	}
 	if err == nil {
 		res.Body.Close()
@@ -183,6 +184,8 @@ func getJSON[T any](ctx context.Context, url string) (T, error) {
 // load asks USGS for everything a snapshot holds. The facts about the
 // volcanoes don't change, they are taken from the snapshot before when there is one.
 func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("loading the volcanoes took more than a minute"))
+	defer cancel()
 	var (
 		volcanoes                                   []volcano
 		us                                          []volcanoInfo

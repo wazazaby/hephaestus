@@ -41,7 +41,7 @@ func main() {
 		scores:        map[string]map[string]score{},
 		daylit:        map[string]daylit{},
 		follows:       map[string]follow{},
-		stops:         map[string]context.CancelFunc{},
+		stops:         map[string]context.CancelCauseFunc{},
 	}
 
 	snap, err := load(ctx, b.client, nil)
@@ -49,6 +49,7 @@ func main() {
 		logger.Warn("unable to load volcanoes, retrying", zap.Error(err))
 		select {
 		case <-ctx.Done():
+			logger.Info("stopping before the volcanoes loaded", zap.NamedError("cause", context.Cause(ctx)))
 			return
 		case <-time.After(10 * time.Second):
 		}
@@ -77,7 +78,7 @@ func main() {
 	}
 	defer session.Close()
 
-	if _, err := session.ApplicationCommandBulkOverwrite(session.State.User.ID, conf.GuildID, commands); err != nil {
+	if _, err := session.ApplicationCommandBulkOverwrite(session.State.User.ID, conf.GuildID, commands, discordgo.WithContext(ctx)); err != nil {
 		logger.Fatal("unable to register commands", zap.Error(err))
 	}
 	logger.Info("hephaestus is up and running", zap.String("user", session.State.User.Username))
@@ -91,5 +92,5 @@ func main() {
 	b.mu.Unlock()
 
 	<-ctx.Done()
-	logger.Info("received close signal, stopping")
+	logger.Info("stopping", zap.NamedError("cause", context.Cause(ctx)))
 }

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -141,6 +143,9 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		seen[r.URL.String()] = true
 		mu.Unlock()
 
+		if err := context.Cause(r.Context()); err != nil {
+			return nil, err
+		}
 		res := &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Header: http.Header{}, Request: r}
 		for part, body := range bodies {
 			if strings.Contains(r.URL.Path, part) {
@@ -341,6 +346,19 @@ func TestCommands(t *testing.T) {
 	b1 := snap.catalog[slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "b1" })]
 	if img, ok := b.daylight(ctx, b1); img.URL != "http://ashcam/foggy.jpg" || !ok {
 		t.Errorf("got %s %t, want the foggy image of a webcam without a clear one", img.URL, ok)
+	}
+
+	// What ended a context comes back in the error.
+	ended, end := context.WithCancelCause(ctx)
+	end(errors.New("ended for the test"))
+	if _, err := load(ended, b.client, nil); !strings.Contains(fmt.Sprint(err), "ended for the test") {
+		t.Errorf("got %v from a load with an ended context, want its cause", err)
+	}
+	interaction := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionApplicationCommand, Data: discordgo.ApplicationCommandInteractionData{
+		Name: "notice", Options: []*discordgo.ApplicationCommandInteractionDataOption{{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: "3"}},
+	}}}
+	if _, err := b.answer(ended, nil, interaction, snap); !strings.Contains(fmt.Sprint(err), "ended for the test") {
+		t.Errorf("got %v from a command with an ended context, want its cause", err)
 	}
 
 	// The facts about the volcanoes are only asked for once.
