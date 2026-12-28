@@ -37,6 +37,7 @@ func main() {
 		// ashcam-go retries by itself, so it gets the transport without the retry.
 		client:        ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: usgsTransport})),
 		alertChannels: map[string]string{},
+		digests:       map[string]digest{},
 		follows:       map[string]follow{},
 		stops:         map[string]context.CancelFunc{},
 	}
@@ -54,15 +55,11 @@ func main() {
 	b.current.Store(snap)
 	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
 
-	if saved, err := os.ReadFile(alertsFile); err == nil {
-		if err := json.Unmarshal(saved, &b.alertChannels); err != nil {
-			logger.Fatal("unable to parse alerts file", zap.Error(err))
-		}
-	}
-
-	if saved, err := os.ReadFile(followsFile); err == nil {
-		if err := json.Unmarshal(saved, &b.follows); err != nil {
-			logger.Fatal("unable to parse follows file", zap.Error(err))
+	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests} {
+		if saved, err := os.ReadFile(file); err == nil {
+			if err := json.Unmarshal(saved, into); err != nil {
+				logger.Fatal("unable to parse saved file", zap.String("file", file), zap.Error(err))
+			}
 		}
 	}
 
@@ -84,6 +81,7 @@ func main() {
 	logger.Info("hephaestus is up and running", zap.String("user", session.State.User.Username))
 
 	go b.watch(ctx, session)
+	go b.postDigests(ctx, session)
 	b.followsMu.Lock()
 	for channel, f := range b.follows {
 		b.startFollow(ctx, session, channel, f)

@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/color/palette"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
+	"image/png"
+	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -25,14 +30,11 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	}
 
 	// Night images are mostly black, they are only used when there is nothing else.
-	// The API doesn't flag every image, the sun tells for the others.
-	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool {
-		return cmp.Or(i.TimeOfDay, i.Sun.TimeOfDay()) == ashcam.Night
-	})
+	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool { return i.TimeOfDay == ashcam.Night })
 	if len(day) >= 2 {
 		images = day
 	}
-	const maxFrames, maxWidth = 20, 400
+	const maxFrames = 20
 	if len(images) > maxFrames {
 		sampled := make([]ashcam.Image, maxFrames)
 		for i := range sampled {
@@ -41,10 +43,82 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 		images = sampled
 	}
 
+	return animate(ctx, client, images, 25)
+}
+
+// monthlapses keeps the GIFs of [monthlapse] for a day, they take sixty
+// requests to build.
+var monthlapses sync.Map
+
+type cachedGIF struct {
+	at   time.Time
+	data []byte
+}
+
+// monthlapse builds a GIF of the last 30 days of a webcam, one image a day
+// taken around the middle of it. USGS keeps its images about that long.
+func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
+	if cached, ok := monthlapses.Load(w.Code); ok && time.Since(cached.(cachedGIF).at) < 24*time.Hour {
+		return bytes.NewBuffer(cached.(cachedGIF).data), nil
+	}
+
+	// The sunset the API gives can be the one before the sunrise.
+	daylight := w.Sun.Sunset.Sub(w.Sun.Sunrise) % (24 * time.Hour)
+	if daylight < 0 {
+		daylight += 24 * time.Hour
+	}
+	midday := w.Sun.Sunrise.Add(daylight / 2)
+	if w.Sun.Sunrise.IsZero() {
+		midday = time.Now()
+	}
+	for midday.After(time.Now()) {
+		midday = midday.Add(-24 * time.Hour)
+	}
+
+	const days = 30
+	picked := make([]ashcam.Image, days)
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i := range days {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			at := midday.AddDate(0, 0, i+1-days)
+			// An empty range still takes the API two seconds to answer.
+			if at.Before(w.FirstImage) {
+				return
+			}
+			images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: at.Add(-3 * time.Hour), Until: at.Add(time.Hour), Limit: 1})
+			if err == nil && len(images) > 0 {
+				picked[i] = images[0]
+			}
+		})
+	}
+	wg.Wait()
+	picked = slices.DeleteFunc(picked, func(i ashcam.Image) bool { return i.URL == "" })
+	if len(picked) < 2 {
+		return nil, fmt.Errorf("unable to find a month of images of %s", w.Code)
+	}
+
+	animation, err := animate(ctx, client, picked, 30)
+	if err != nil {
+		return nil, err
+	}
+	monthlapses.Store(w.Code, cachedGIF{at: time.Now(), data: bytes.Clone(animation.Bytes())})
+	return animation, nil
+}
+
+// animate downloads images and turns them into a GIF, delay hundredths of a
+// second apart.
+func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, delay int) (*bytes.Buffer, error) {
+	const maxWidth = 400
 	frames := make([]*image.Paletted, len(images))
+	slots := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, img := range images {
 		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			data, err := client.Download(ctx, img.URL)
 			if err != nil {
 				return
@@ -79,11 +153,11 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	for _, frame := range frames {
 		if frame != nil && (len(out.Image) == 0 || frame.Rect == out.Image[0].Rect) {
 			out.Image = append(out.Image, frame)
-			out.Delay = append(out.Delay, 25)
+			out.Delay = append(out.Delay, delay)
 		}
 	}
 	if len(out.Image) == 0 {
-		return nil, fmt.Errorf("unable to download any image of %s", w.Code)
+		return nil, errors.New("unable to download any image")
 	}
 	out.Delay[len(out.Delay)-1] = 200
 
@@ -92,4 +166,104 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 		return nil, fmt.Errorf("unable to encode timelapse, err: %w", err)
 	}
 	return &buf, nil
+}
+
+// regions are the areas /map can draw, as west, south, east and north bounds.
+// The map service can't draw across the antimeridian, which leaves out the
+// westernmost Aleutians, and Samoa and the Marianas have a volcano or three.
+var regions = map[string][4]float64{
+	"Alaska":   {-180, 50, -130, 63.5},
+	"The West": {-126, 32, -108, 50},
+	"Hawaii":   {-158.5, 18.3, -154.3, 21.5},
+}
+
+// digits are 3x5 bitmaps, the map has no font to label its volcanoes with.
+var digits = [10]string{
+	"111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+	"111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111",
+}
+
+// volcanoMap draws the monitored volcanoes of a region on a USGS map, colored
+// by alert level. Those above normal get a number, and a line in the legend
+// it returns.
+func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, region string) (*bytes.Buffer, []string, error) {
+	// Web Mercator, which the map service draws in.
+	project := func(long, lat float64) (float64, float64) {
+		const half = 20037508.34
+		return long * half / 180, math.Log(math.Tan((90+lat)*math.Pi/360)) * half / math.Pi
+	}
+	bounds := regions[region]
+	west, south := project(bounds[0], bounds[1])
+	east, north := project(bounds[2], bounds[3])
+	scale := 1000 / max(east-west, north-south)
+	width, height := int((east-west)*scale), int((north-south)*scale)
+
+	// Download fetches any image, with the retries the USGS services need.
+	data, err := client.Download(ctx, fmt.Sprintf(
+		"https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/export?bbox=%f,%f,%f,%f&bboxSR=3857&imageSR=3857&size=%d,%d&format=png&f=image",
+		west, south, east, north, width, height,
+	))
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to get map, err: %w", err)
+	}
+	base, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to decode map, err: %w", err)
+	}
+	canvas := image.NewRGBA(base.Bounds())
+	draw.Draw(canvas, canvas.Rect, base, base.Bounds().Min, draw.Src)
+
+	// The most active volcanoes are drawn last, on top of the others.
+	volcanoes := slices.Clone(snap.volcanoes)
+	slices.SortStableFunc(volcanoes, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
+	black, white := color.RGBA{A: 255}, color.RGBA{255, 255, 255, 255}
+	var legend []string
+	for _, v := range volcanoes {
+		info := snap.infos[v.VNum]
+		x, y := project(info.Longitude, info.Latitude)
+		cx, cy := int((x-west)*scale), int((north-y)*scale)
+		if !image.Pt(cx, cy).In(canvas.Rect) {
+			continue
+		}
+
+		rgb, emoji := colorOf(v.ColorCode)
+		fill := color.RGBA{uint8(rgb >> 16), uint8(rgb >> 8), uint8(rgb), 255}
+		radius := 5
+		if v.ColorCode != "GREEN" {
+			radius = 8
+		}
+		for dy := -radius - 2; dy <= radius+2; dy++ {
+			for dx := -radius - 2; dx <= radius+2; dx++ {
+				switch d := dx*dx + dy*dy; {
+				case d <= radius*radius:
+					canvas.SetRGBA(cx+dx, cy+dy, fill)
+				case d <= (radius+2)*(radius+2):
+					canvas.SetRGBA(cx+dx, cy+dy, black)
+				}
+			}
+		}
+		if v.ColorCode == "GREEN" {
+			continue
+		}
+
+		legend = append(legend, fmt.Sprintf("**%d.** %s **%s**: %s", len(legend)+1, emoji, v.Name, v.status()))
+		// The number goes in a white box right of the dot, 3 pixels a bit.
+		label := strconv.Itoa(len(legend))
+		left, top := cx+radius+5, cy-9
+		draw.Draw(canvas, image.Rect(left-3, top-3, left+12*len(label)+1, top+18), image.NewUniform(white), image.Point{}, draw.Src)
+		for n, digit := range label {
+			for bit, set := range digits[digit-'0'] {
+				if set == '1' {
+					px, py := left+12*n+3*(bit%3), top+3*(bit/3)
+					draw.Draw(canvas, image.Rect(px, py, px+3, py+3), image.NewUniform(black), image.Point{}, draw.Src)
+				}
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, nil, fmt.Errorf("unable to encode map, err: %w", err)
+	}
+	return &buf, legend, nil
 }

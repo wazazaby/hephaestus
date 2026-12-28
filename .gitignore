@@ -2,3 +2,4 @@
 .env
 alerts.json
 follows.json
+digests.json

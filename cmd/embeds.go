@@ -28,11 +28,8 @@ func colorOf(code string) (int, string) {
 	return 0x95a5a6, "⚪"
 }
 
-func volcanoEmbed(ctx context.Context, snap *snapshot, v volcano) (*discordgo.MessageEmbed, error) {
-	info, err := facts(ctx, v)
-	if err != nil {
-		return nil, err
-	}
+func volcanoEmbed(snap *snapshot, v volcano) *discordgo.MessageEmbed {
+	info := snap.infos[v.VNum]
 
 	color, emoji := colorOf(v.ColorCode)
 	embed := &discordgo.MessageEmbed{
@@ -61,10 +58,11 @@ func volcanoEmbed(ctx context.Context, snap *snapshot, v volcano) (*discordgo.Me
 		embed.Image = &discordgo.MessageEmbedImage{URL: info.ImageURL}
 	}
 
-	return embed, nil
+	return embed
 }
 
-func statusEmbed(snap *snapshot) *discordgo.MessageEmbed {
+// elevated lists the volcanoes above the normal alert level, then counts the others.
+func elevated(snap *snapshot) string {
 	var lines []string
 	for _, v := range snap.volcanoes {
 		if v.ColorCode != "GREEN" {
@@ -73,11 +71,112 @@ func statusEmbed(snap *snapshot) *discordgo.MessageEmbed {
 		}
 	}
 	lines = append(lines, fmt.Sprintf("\n🟢 %d other monitored volcanoes are quiet.", len(snap.volcanoes)-len(lines)))
+	return strings.Join(lines, "\n")
+}
+
+func statusEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	return &discordgo.MessageEmbed{
 		Title:       "Elevated volcanoes",
 		URL:         "https://volcanoes.usgs.gov/hans-public/",
-		Description: strings.Join(lines, "\n"),
+		Description: elevated(snap),
 		Color:       0xe67e22,
+	}
+}
+
+// digestEmbed sums the day up: who is elevated, what moved in the last 24
+// hours, and a view of the most active volcano that has a webcam.
+func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
+	embed := &discordgo.MessageEmbed{
+		Title:       "Volcano digest",
+		URL:         "https://volcanoes.usgs.gov/hans-public/",
+		Description: elevated(snap),
+		Color:       0xe67e22,
+		Timestamp:   time.Now().Format(time.RFC3339),
+	}
+
+	var recent []string
+	for _, n := range notices {
+		if time.Since(time.Unix(n.SentUnix, 0)) < 24*time.Hour {
+			_, emoji := colorOf(n.ColorCode)
+			recent = append(recent, fmt.Sprintf("%s **%s**: [%s / %s](%s), <t:%d:R>", emoji, n.Name, n.AlertLevel, n.ColorCode, n.URL, n.SentUnix))
+		}
+	}
+	if len(recent) > 0 {
+		embed.Description += "\n\n**Notices in the last 24 hours**\n" + strings.Join(recent[:min(len(recent), 10)], "\n")
+	}
+
+	if watched := snap.withWebcams(); len(watched) > 0 {
+		top := slices.MaxFunc(watched, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
+		cam := snap.webcams[top.VNum][0]
+		embed.Image = &discordgo.MessageEmbedImage{URL: cam.NewestImage.URL}
+		embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + cam.Name}
+	}
+	return embed
+}
+
+// historyEmbed lists the notices for aviation about a volcano, newest first.
+func historyEmbed(v volcano, info volcanoInfo, notices []vona) *discordgo.MessageEmbed {
+	color, _ := colorOf(v.ColorCode)
+	embed := &discordgo.MessageEmbed{
+		Title: v.Name + " over the last year",
+		URL:   info.URL,
+		Color: color,
+	}
+
+	notices = slices.DeleteFunc(slices.Clone(notices), func(n vona) bool { return n.VNum != v.VNum })
+	if len(notices) == 0 {
+		embed.Description = "No notice in the last year, it is " + v.status() + "."
+		return embed
+	}
+	const maxLines = 10
+	var lines []string
+	for _, n := range notices[:min(len(notices), maxLines)] {
+		// The synopsis starts with the observatory, the volcano and its level.
+		_, text, _ := strings.Cut(n.Synopsis, " - ")
+		if runes := []rune(text); len(runes) > 200 {
+			text = string(runes[:200]) + "…"
+		}
+		_, emoji := colorOf(n.ColorCode)
+		lines = append(lines, fmt.Sprintf("%s <t:%d:D> **[%s / %s](%s)**\n%s", emoji, n.SentUnix, n.AlertLevel, n.ColorCode, n.URL, text))
+	}
+	embed.Description = strings.Join(lines, "\n\n")
+	embed.Footer = &discordgo.MessageEmbedFooter{Text: fmt.Sprintf("%d notices for aviation in the last year, the %d newest shown", len(notices), len(lines))}
+	return embed
+}
+
+// sunEmbed tells when the sun rises and sets at a volcano, from one of its webcams.
+func sunEmbed(v volcano, w ashcam.Webcam) *discordgo.MessageEmbed {
+	// The API gives the sunrise and sunset of the UTC date, the next ones are
+	// a matter of days. It doesn't know the timezone of its webcams, Discord
+	// shows the reader's.
+	next := func(t time.Time) string {
+		t = t.Add(time.Since(t).Truncate(24 * time.Hour))
+		if t.Before(time.Now()) {
+			t = t.Add(24 * time.Hour)
+		}
+		return fmt.Sprintf("<t:%d:t>, <t:%d:R>", t.Unix(), t.Unix())
+	}
+	// The sunset the API gives can be the one before the sunrise.
+	daylight := w.Sun.Sunset.Sub(w.Sun.Sunrise) % (24 * time.Hour)
+	if daylight < 0 {
+		daylight += 24 * time.Hour
+	}
+
+	description := "🌙 It is night at " + v.Name + "."
+	if w.Sun.TimeOfDay() == ashcam.Day {
+		description = "☀️ It is day at " + v.Name + "."
+	}
+	color, _ := colorOf(v.ColorCode)
+	return &discordgo.MessageEmbed{
+		Title:       "The sun at " + v.Name,
+		Description: description,
+		Color:       color,
+		Fields: []*discordgo.MessageEmbedField{
+			{Name: "Next sunrise", Value: next(w.Sun.Sunrise)},
+			{Name: "Next sunset", Value: next(w.Sun.Sunset)},
+			{Name: "Daylight", Value: fmt.Sprintf("%d h %02d min", int(daylight.Hours()), int(daylight.Minutes())%60)},
+		},
+		Footer: &discordgo.MessageEmbedFooter{Text: "Civil twilight, seen from " + w.Name},
 	}
 }
 
