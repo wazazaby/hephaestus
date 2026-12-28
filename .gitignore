@@ -4,5 +4,6 @@ alerts.json
 follows.json
 digests.json
 scores.json
-daylit.json
+sights.json
+/frames/
 *.json.tmp

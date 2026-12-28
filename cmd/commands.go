@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -150,9 +151,13 @@ const (
 	followsFile = "follows.json"
 	digestsFile = "digests.json"
 	scoresFile  = "scores.json"
-	daylitFile  = "daylit.json"
+	sightsFile  = "sights.json"
+	// framesDir holds the frames of the timelapses, as <webcam>/<unix time>.jpg.
+	framesDir = "frames"
 	// clear is the [detail] from which an image shows its volcano well.
 	clear = 12
+	// thumbClear is the same for a thumbnail, which is 150 pixels wide.
+	thumbClear = 6
 	// minBrightness is the mean brightness, out of 255, under which an image is black.
 	minBrightness = 72
 )
@@ -189,17 +194,34 @@ type bot struct {
 	stops   map[string]context.CancelCauseFunc
 	// scores maps a server to the quiz score of its members.
 	scores map[string]map[string]score
-	// daylit maps a webcam to its clearest image of the day, found when newest
-	// was its newest image.
-	daylit map[string]daylit
+	// sights maps a webcam to what [bot.rate] saw of it.
+	sights map[string]sight
 }
 
-type daylit struct {
-	Newest  int       `json:"newest"`
-	URL     string    `json:"url"`
-	Taken   time.Time `json:"taken"`
-	Detail  float64   `json:"detail"`
-	Scanned time.Time `json:"scanned"`
+// rated is an image and its [detail].
+type rated struct {
+	URL    string    `json:"url"`
+	Taken  time.Time `json:"taken"`
+	Detail float64   `json:"detail"`
+}
+
+// sight is what the bot saw of a webcam over the last 24 hours.
+type sight struct {
+	// Newest is the last image rated, Framed when the last frame was kept.
+	Newest string    `json:"newest"`
+	Framed time.Time `json:"framed"`
+	// Best holds the image that shows the most, then the ones that take over as
+	// it gets older than a day: each shows more than every image after it.
+	Best []rated `json:"best"`
+}
+
+// add takes a new image in, and drops the ones it makes useless: the older
+// than a day, and those that don't show more. Past clear, a busier view is not
+// a better one.
+func (s *sight) add(v rated) {
+	s.Best = append(slices.DeleteFunc(slices.Clone(s.Best), func(o rated) bool {
+		return time.Since(o.Taken) > 24*time.Hour || min(o.Detail, clear) <= min(v.Detail, clear)
+	}), v)
 }
 
 // score is how a member does at the quiz.
@@ -302,7 +324,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	// The images of /activity are the ones USGS flagged, they stay as they are.
 	if data.Name != "activity" {
-		b.brighten(ctx, snap, r.embeds)
+		b.brighten(snap, r.embeds)
 	}
 	edit := discordgo.WebhookEdit{Files: r.files}
 	if r.content != "" {
@@ -354,7 +376,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	case data.Name == "tallest":
 		return reply{embeds: []*discordgo.MessageEmbed{tallestEmbed(snap)}}, nil
 	case data.Name == "eruptions":
-		embeds := eruptionEmbeds(b.sharpen(ctx, snap, snap.erupting()...), snap.notices)
+		embeds := eruptionEmbeds(b.sharpen(snap, snap.erupting()...), snap.notices)
 		if len(embeds) == 0 {
 			return reply{content: "No volcano is at ORANGE or RED right now, `/status` lists the ones above normal."}, nil
 		}
@@ -422,7 +444,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	color, _ := colorOf(v.ColorCode)
 	cams := snap.webcams[v.VNum]
 	if slices.Contains([]string{"volcano", "random", "webcam", "webcams", "compare", "timelapse", "follow"}, data.Name) {
-		cams = b.clearest(ctx, cams)
+		cams = b.clearest(cams)
 	}
 
 	switch data.Name {
@@ -490,7 +512,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		}
 		// The image posted right away is one that shows something.
 		w := cams[0]
-		w.NewestImage, _ = b.daylight(ctx, w)
+		w.NewestImage, _ = b.daylight(w)
 		return reply{content: b.setFollow(botCtx, s, i, &w, minutes)}, nil
 	}
 	return reply{embeds: []*discordgo.MessageEmbed{volcanoEmbed(snap, v, cams)}}, nil
@@ -507,7 +529,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
 	answer, shown, best := watched[0], snap.webcams[watched[0].VNum][0].NewestImage, 0.0
 	for _, v := range watched[:4] {
-		if img, detail := b.daylight(ctx, b.clearest(ctx, snap.webcams[v.VNum])[0]); detail > best {
+		if img, detail := b.daylight(b.clearest(snap.webcams[v.VNum])[0]); detail > best {
 			answer, shown, best = v, img, detail
 		}
 		if best >= clear {
@@ -562,107 +584,161 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
-// look downloads an image and returns its [detail], 0 when it can't.
-func (b *bot) look(ctx context.Context, img ashcam.Image) float64 {
-	data, err := b.client.Download(ctx, img.URL)
+// look downloads an image and returns its [detail], measured step pixels apart.
+func (b *bot) look(ctx context.Context, url string, step int) (float64, error) {
+	data, err := b.client.Download(ctx, url)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("unable to download image, err: %w", err)
 	}
 	picture, err := jpeg.Decode(bytes.NewReader(data))
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("unable to decode image, err: %w", err)
 	}
-	return detail(picture)
+	return detail(picture, step), nil
+}
+
+// rate looks at the webcams that have a new image, so that no command has to.
+// The thumbnail of the image tells how much it shows, and its medium version
+// is kept as a frame of [timelapse] twenty times a day.
+func (b *bot) rate(ctx context.Context, snap *snapshot) {
+	ctx, cancel := context.WithTimeoutCause(ctx, 4*time.Minute, errors.New("rating the new images took more than 4 minutes"))
+	defer cancel()
+	slots := make(chan struct{}, 8)
+	start, images := time.Now(), 0
+	var wg sync.WaitGroup
+	for _, cams := range snap.webcams {
+		for _, w := range cams {
+			b.mu.Lock()
+			seen := b.sights[w.Code]
+			b.mu.Unlock()
+			if seen.Newest == w.NewestImage.URL {
+				continue
+			}
+			images++
+			wg.Go(func() {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+				shows, err := b.look(ctx, w.CurrentThumbImageURL, 1)
+				if err != nil {
+					b.logger.Warn("unable to rate image", zap.String("webcam", w.Code), zap.Error(err))
+					return
+				}
+				shows = shows * clear / thumbClear
+				// A webcam seen for the first time in a day may have shown more before.
+				known := slices.ContainsFunc(seen.Best, func(v rated) bool { return time.Since(v.Taken) <= 24*time.Hour })
+				if !known && shows < clear {
+					past, err := b.past(ctx, w)
+					if err != nil {
+						b.logger.Warn("unable to rate the last day", zap.String("webcam", w.Code), zap.Error(err))
+						return
+					}
+					for _, v := range past {
+						seen.add(v)
+					}
+				}
+				seen.add(rated{URL: w.NewestImage.URL, Taken: w.NewestImage.Time, Detail: shows})
+				seen.Newest = w.NewestImage.URL
+
+				every := 24 * time.Hour / 20
+				if daylight := w.Sun.Daylight(); daylight > 0 {
+					every = daylight / 20
+				}
+				if shows > 0 && w.NewestImage.Time.Sub(seen.Framed) >= every {
+					dir := filepath.Join(framesDir, w.Code)
+					os.MkdirAll(dir, 0o755)
+					frame, err := b.client.Download(ctx, w.CurrentMediumImageURL)
+					if err == nil {
+						err = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.jpg", w.NewestImage.Time.Unix())), frame, 0o600)
+					}
+					if err != nil {
+						b.logger.Warn("unable to keep frame", zap.String("webcam", w.Code), zap.Error(err))
+					} else {
+						seen.Framed = w.NewestImage.Time
+						kept(w.Code)
+					}
+				}
+				b.mu.Lock()
+				b.sights[w.Code] = seen
+				b.mu.Unlock()
+			})
+		}
+	}
+	wg.Wait()
+	b.mu.Lock()
+	b.save(sightsFile, b.sights)
+	b.mu.Unlock()
+	b.logger.Info("rated the new images", zap.Int("images", images), zap.Duration("took", time.Since(start)))
+}
+
+// past rates one image every two hours of the last day of a webcam, oldest
+// first and up to a clear one.
+func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
+	images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
+	if err != nil {
+		return nil, fmt.Errorf("unable to get images, err: %w", err)
+	}
+	var seen []rated
+	last := w.NewestImage.Time
+	for _, img := range images {
+		if last.Sub(img.Time) < 2*time.Hour {
+			continue
+		}
+		last = img.Time
+		shows, err := b.look(ctx, img.URL, 8)
+		if err != nil {
+			continue
+		}
+		seen = append(seen, rated{URL: img.URL, Taken: img.Time, Detail: shows})
+		if shows >= clear {
+			break
+		}
+	}
+	slices.Reverse(seen)
+	return seen, nil
 }
 
 // daylight returns the image of the last 24 hours of a webcam that shows the
-// most, and its [detail], 0 when none shows anything: night images are black, which USGS
-// can't tell for the webcams it has no coordinates of, and fog hides the rest.
-func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, float64) {
+// most, as [bot.rate] saw it, and its [detail]: 0 when none shows anything.
+// Night images are black and fog hides the rest.
+func (b *bot) daylight(w ashcam.Webcam) (ashcam.Image, float64) {
 	b.mu.Lock()
-	known, ok := b.daylit[w.Code]
-	b.mu.Unlock()
-	if ok && known.Newest == w.NewestImage.ID {
-		return ashcam.Image{URL: known.URL, Time: known.Taken}, known.Detail
-	}
-
-	best, image, scanned := b.look(ctx, w.NewestImage), w.NewestImage, known.Scanned
-	switch {
-	case best >= clear:
-	// The images in between were looked at already.
-	case time.Since(scanned) < 2*time.Hour:
-		if known.Detail > best {
-			best, image = known.Detail, ashcam.Image{URL: known.URL, Time: known.Taken}
-		}
-	default:
-		scanned = time.Now()
-		images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
-		if err != nil {
-			b.logger.Warn("unable to look for a daylight image", zap.String("webcam", w.Code), zap.Error(err))
-			return w.NewestImage, best
-		}
-		// One image every two hours is enough to land in the day.
-		last := w.NewestImage.Time
-		for _, img := range images {
-			if last.Sub(img.Time) < 2*time.Hour {
-				continue
-			}
-			last = img.Time
-			if d := b.look(ctx, img); d > best {
-				best, image = d, img
-			}
-			if best >= clear {
-				break
-			}
+	defer b.mu.Unlock()
+	for _, v := range b.sights[w.Code].Best {
+		if time.Since(v.Taken) <= 24*time.Hour {
+			return ashcam.Image{URL: v.URL, Time: v.Taken}, v.Detail
 		}
 	}
-
-	b.mu.Lock()
-	b.daylit[w.Code] = daylit{Newest: w.NewestImage.ID, URL: image.URL, Taken: image.Time, Detail: best, Scanned: scanned}
-	b.save(daylitFile, b.daylit)
-	b.mu.Unlock()
-	return image, best
+	return w.NewestImage, 0
 }
 
 // clearest puts first the webcams that show something, then the foggy ones,
-// then the black ones, among the four a command shows at most.
-func (b *bot) clearest(ctx context.Context, cams []ashcam.Webcam) []ashcam.Webcam {
-	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking for the clearest webcam took more than a minute"))
-	defer cancel()
-	shown := cams[:min(len(cams), 4)]
-	details := make([]float64, len(shown))
-	var wg sync.WaitGroup
-	for i, w := range shown {
-		wg.Go(func() { _, details[i] = b.daylight(ctx, w) })
-	}
-	wg.Wait()
-	detail := make(map[string]float64, len(shown))
-	for i, w := range shown {
-		// Past clear, a busier view is not a better one.
-		detail[w.Code] = min(details[i], clear)
+// then the black ones.
+func (b *bot) clearest(cams []ashcam.Webcam) []ashcam.Webcam {
+	shows := make(map[string]float64, len(cams))
+	for _, w := range cams {
+		_, shows[w.Code] = b.daylight(w)
 	}
 	sorted := slices.Clone(cams)
-	slices.SortStableFunc(sorted[:len(shown)], func(a, b ashcam.Webcam) int { return cmp.Compare(detail[b.Code], detail[a.Code]) })
+	slices.SortStableFunc(sorted, func(x, y ashcam.Webcam) int {
+		return cmp.Compare(min(shows[y.Code], clear), min(shows[x.Code], clear))
+	})
 	return sorted
 }
 
 // sharpen returns the snapshot with the clearest webcam of these volcanoes first.
-func (b *bot) sharpen(ctx context.Context, snap *snapshot, volcanoes ...volcano) *snapshot {
+func (b *bot) sharpen(snap *snapshot, volcanoes ...volcano) *snapshot {
 	sharp := *snap
 	sharp.webcams = maps.Clone(snap.webcams)
 	for _, v := range volcanoes {
 		if cams := snap.webcams[v.VNum]; len(cams) > 1 {
-			sharp.webcams[v.VNum] = b.clearest(ctx, cams)
+			sharp.webcams[v.VNum] = b.clearest(cams)
 		}
 	}
 	return &sharp
 }
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
-func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.MessageEmbed) {
-	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking for clear images took more than a minute"))
-	defer cancel()
-	var wg sync.WaitGroup
+func (b *bot) brighten(snap *snapshot, embeds []*discordgo.MessageEmbed) {
 	for _, embed := range embeds {
 		if embed.Image == nil {
 			continue
@@ -671,14 +747,11 @@ func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.
 		if idx < 0 {
 			continue
 		}
-		wg.Go(func() {
-			if img, detail := b.daylight(ctx, snap.catalog[idx]); detail > 0 && img.URL != embed.Image.URL {
-				embed.Image.URL = img.URL
-				embed.Timestamp = img.Time.Format(time.RFC3339)
-			}
-		})
+		if img, detail := b.daylight(snap.catalog[idx]); detail > 0 && img.URL != embed.Image.URL {
+			embed.Image.URL = img.URL
+			embed.Timestamp = img.Time.Format(time.RFC3339)
+		}
 	}
-	wg.Wait()
 }
 
 // click answers a quiz button or the webcam menu of /webcams.
@@ -697,7 +770,7 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 			return
 		}
 		embeds, menu := webcamEmbeds([]ashcam.Webcam{w}, 0x3498db), webcamMenu(snap.webcams[w.VNum], w.Code)
-		b.brighten(ctx, snap, embeds)
+		b.brighten(snap, embeds)
 		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 			s.FollowupMessageCreate(i.Interaction, false, &discordgo.WebhookParams{Content: sorry, Flags: discordgo.MessageFlagsEphemeral}, discordgo.WithContext(ctx))
@@ -797,7 +870,7 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 	if o, ok := option(data, "channel"); ok {
 		d.Channel = o.ChannelValue(nil).ID
 		// Posting one right away proves the bot can write there.
-		if _, err := s.ChannelMessageSendEmbed(d.Channel, b.digest(ctx, snap), discordgo.WithContext(ctx)); err != nil {
+		if _, err := s.ChannelMessageSendEmbed(d.Channel, b.digest(snap), discordgo.WithContext(ctx)); err != nil {
 			return "I can't post in <#" + d.Channel + ">, give me access to it first."
 		}
 		subscribed = true
@@ -816,12 +889,12 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 }
 
 // digest sums the day up, with the clearest view of the most active volcano.
-func (b *bot) digest(ctx context.Context, snap *snapshot) *discordgo.MessageEmbed {
+func (b *bot) digest(snap *snapshot) *discordgo.MessageEmbed {
 	if watched := snap.withWebcams(); len(watched) > 0 {
-		snap = b.sharpen(ctx, snap, slices.MaxFunc(watched, byRank))
+		snap = b.sharpen(snap, slices.MaxFunc(watched, byRank))
 	}
 	embed := digestEmbed(snap, snap.notices)
-	b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
+	b.brighten(snap, []*discordgo.MessageEmbed{embed})
 	return embed
 }
 
@@ -844,7 +917,7 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 			continue
 		}
 
-		embed := b.digest(ctx, b.current.Load())
+		embed := b.digest(b.current.Load())
 		for guild, d := range due {
 			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
 				b.logger.Error("unable to post digest", zap.String("channel", d.Channel), zap.Error(err))
@@ -968,9 +1041,9 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 			seen = img.ID
 			// Night images are black.
 			lookCtx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking at a followed image took more than a minute"))
-			lit := b.look(lookCtx, img) > 0
+			shows, _ := b.look(lookCtx, img.URL, 8)
 			cancel()
-			if !lit {
+			if shows == 0 {
 				continue
 			}
 			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img), discordgo.WithContext(ctx)); err != nil {
@@ -982,9 +1055,10 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 	}()
 }
 
-// watch reloads the volcanoes every 5 minutes and posts the alert level
-// changes in the channels subscribed with /alerts.
+// watch reloads the volcanoes every 5 minutes, rates their new images and
+// posts the alert level changes in the channels subscribed with /alerts.
 func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
+	b.rate(ctx, b.current.Load())
 	for {
 		select {
 		case <-ctx.Done():
@@ -998,8 +1072,9 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 		}
 		old := b.current.Swap(snap)
 		moved := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return slices.Contains(old.volcanoes, v) })
-		embeds := alertEmbeds(old, b.sharpen(ctx, snap, moved...))
-		b.brighten(ctx, snap, embeds)
+		b.rate(ctx, snap)
+		embeds := alertEmbeds(old, b.sharpen(snap, moved...))
+		b.brighten(snap, embeds)
 
 		b.mu.Lock()
 		channels := slices.Collect(maps.Values(b.alertChannels))

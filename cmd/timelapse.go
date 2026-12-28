@@ -13,8 +13,11 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +25,32 @@ import (
 )
 
 // timelapse builds a GIF out of the images a webcam took in the last 24 hours.
+// kept lists the frames of the last day of a webcam, oldest first, and removes
+// the older ones.
+func kept(code string) []string {
+	names, _ := filepath.Glob(filepath.Join(framesDir, code, "*.jpg"))
+	slices.Sort(names)
+	return slices.DeleteFunc(names, func(name string) bool {
+		unix, _ := strconv.ParseInt(strings.TrimSuffix(filepath.Base(name), ".jpg"), 10, 64)
+		if time.Since(time.Unix(unix, 0)) <= 24*time.Hour {
+			return false
+		}
+		os.Remove(name)
+		return true
+	})
+}
+
+// timelapse animates the last 24 hours of a webcam: from the frames [bot.rate]
+// kept when it has been running long enough, from USGS otherwise.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
+	if names := kept(w.Code); len(names) >= 12 {
+		pictures := make([][]byte, len(names))
+		for i, name := range names {
+			pictures[i], _ = os.ReadFile(name)
+		}
+		return animate(pictures, 25)
+	}
+
 	images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour), OldestFirst: true})
 	if err != nil {
 		return nil, fmt.Errorf("unable to get images, err: %w", err)
@@ -42,7 +70,7 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 		images = sampled
 	}
 
-	return animate(ctx, client, images, 25)
+	return animate(fetch(ctx, client, images), 25)
 }
 
 // monthlapses keeps the GIFs of [monthlapse] for a day, they take sixty
@@ -94,7 +122,7 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 		return nil, fmt.Errorf("unable to find a month of images of %s", w.Code)
 	}
 
-	animation, err := animate(ctx, client, picked, 30)
+	animation, err := animate(fetch(ctx, client, picked), 30)
 	if err != nil {
 		return nil, err
 	}
@@ -102,10 +130,10 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 	return animation, nil
 }
 
-// detail is how much a pixel of a picture differs from its neighbors, 0 for a
-// black picture: fog is around 5 and a clear view above 12.
-func detail(picture image.Image) float64 {
-	const step = 8
+// detail is how much a pixel of a picture differs from the ones step pixels
+// away, 0 for a black picture: 8 pixels apart, fog is around 5 and a clear view
+// above 12.
+func detail(picture image.Image, step int) float64 {
 	gray := func(x, y int) int {
 		red, green, blue, _ := picture.At(x, y).RGBA()
 		return int((299*red + 587*green + 114*blue) / 1000 >> 8)
@@ -127,26 +155,34 @@ func detail(picture image.Image) float64 {
 	return float64(differences)/float64(pixels) + 1
 }
 
-// animate downloads images and turns them into a GIF, delay hundredths of a
-// second apart.
-func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, delay int) (*bytes.Buffer, error) {
-	const maxWidth = 400
-	frames, black := make([]*image.Paletted, len(images)), make([]bool, len(images))
+// fetch downloads images, eight at a time. One that fails is left empty.
+func fetch(ctx context.Context, client *ashcam.Client, images []ashcam.Image) [][]byte {
+	pictures := make([][]byte, len(images))
 	slots := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, img := range images {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			data, err := client.Download(ctx, img.URL)
-			if err != nil {
-				return
-			}
+			pictures[i], _ = client.Download(ctx, img.URL)
+		})
+	}
+	wg.Wait()
+	return pictures
+}
+
+// animate turns JPEG pictures into a GIF, delay hundredths of a second apart.
+func animate(pictures [][]byte, delay int) (*bytes.Buffer, error) {
+	const maxWidth = 400
+	frames, black := make([]*image.Paletted, len(pictures)), make([]bool, len(pictures))
+	var wg sync.WaitGroup
+	for i, data := range pictures {
+		wg.Go(func() {
 			decoded, err := jpeg.Decode(bytes.NewReader(data))
 			if err != nil {
 				return
 			}
-			black[i] = detail(decoded) == 0
+			black[i] = detail(decoded, 8) == 0
 			// Every image the JPEG decoder returns has the typed accessors, which
 			// don't allocate a color per pixel.
 			src := decoded.(image.RGBA64Image)
@@ -175,7 +211,7 @@ func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, 
 			lit++
 		}
 	}
-	// A frame that failed to download is skipped, and so is one of another
+	// A picture that could not be read is skipped, and so is one of another
 	// size, which the GIF encoder refuses.
 	var out gif.GIF
 	for i, frame := range frames {

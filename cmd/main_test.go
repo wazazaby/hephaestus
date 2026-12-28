@@ -52,6 +52,7 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 
 	webcam := func(code, vnum string, age, first int64, night, more string) string {
 		return fmt.Sprintf(`{"webcamCode":%[1]q,"webcamName":"Cam [%[1]s]","vnum":%[2]q,"firstImageTimestamp":%[3]d,"lastImageTimestamp":%[4]d,
+			"currentThumbImageUrl":"http://ashcam/thumb-%[1]s.jpg","currentMediumImageUrl":"http://ashcam/medium-%[1]s.jpg",
 			"newestImage":{"imageUrl":"http://ashcam/%[1]s.jpg","imageTimestamp":%[4]d,"isNighttimeInd":%[5]q}%[6]s}`, code, vnum, unix-first, unix-age, night, more)
 	}
 	// Five of the 35 images of the last day are taken at night, and can't be downloaded.
@@ -64,17 +65,21 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		images = append(images, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d,"isNighttimeInd":%q}`, name, unix-int64(35-i)*600, night))
 	}
 
-	// gray is an image of that brightness, with stripes that much brighter.
-	gray := func(y, stripes uint8) string {
+	// striped is an image of that brightness, with stripes that wide and that
+	// much brighter.
+	striped := func(y, stripes uint8, wide int) string {
 		var encoded bytes.Buffer
 		filled := image.NewRGBA(image.Rect(0, 0, 160, 120))
 		draw.Draw(filled, filled.Bounds(), image.NewUniform(color.Gray{y}), image.Point{}, draw.Src)
-		for x := 0; x < 160; x += 16 {
-			draw.Draw(filled, image.Rect(x, 0, x+8, 120), image.NewUniform(color.Gray{y + stripes}), image.Point{}, draw.Src)
+		for x := 0; x < 160; x += 2 * wide {
+			draw.Draw(filled, image.Rect(x, 0, x+wide, 120), image.NewUniform(color.Gray{y + stripes}), image.Point{}, draw.Src)
 		}
-		jpeg.Encode(&encoded, filled, nil)
+		jpeg.Encode(&encoded, filled, &jpeg.Options{Quality: 100})
 		return encoded.String()
 	}
+	gray := func(y, stripes uint8) string { return striped(y, stripes, 8) }
+	// A thumbnail shows half the detail of its image.
+	thumb := func(y, stripes uint8) string { return striped(y, stripes/2, 1) }
 
 	bodies := map[string]string{
 		"/c1.jpg":     gray(minBrightness+3, 40),
@@ -82,6 +87,15 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		"/foggy.jpg":  gray(minBrightness+3, 6),
 		"/bright.jpg": gray(minBrightness+3, 0),
 		"/dim.jpg":    gray(minBrightness-50, 60),
+		// The newest image of c1 is clear, the one of c2 and of c3 black.
+		"/thumb-c1.jpg":     thumb(minBrightness+3, 40),
+		"/thumb-c2.jpg":     thumb(minBrightness-50, 60),
+		"/thumb-c3.jpg":     thumb(minBrightness-50, 60),
+		"/thumb-clear.jpg":  thumb(minBrightness+3, 40),
+		"/thumb-foggy.jpg":  thumb(minBrightness+3, 6),
+		"/thumb-bright.jpg": thumb(minBrightness+3, 0),
+		"/thumb-dim.jpg":    thumb(minBrightness-50, 60),
+		"/medium-c1.jpg":    gray(minBrightness+3, 40),
 		// Newest first: too close to the newest image, dim, bright, foggy, bright, clear, and never looked at.
 		"/imageApi/webcam/c2/": `{"images":[` + strings.Join([]string{
 			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-hour),
@@ -133,8 +147,9 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		// Nothing clear here, fog still shows more than a flat image.
 		"/imageApi/webcam/b1/": fmt.Sprintf(`{"images":[{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/foggy.jpg","imageTimestamp":%d},
 			{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}]}`, unix-2*day-3*hour, unix-2*day-6*hour, unix-2*day-9*hour),
-		"/imageApi/webcam/c3/": `{"images":[` + strings.Join(images, ",") + `]}`,
-		"/imageApi/webcam/c1/": `{"images":[` + images[1] + `]}`,
+		"/imageApi/webcam/c3/":  `{"images":[` + strings.Join(images, ",") + `]}`,
+		"/imageApi/webcam/quiz": `{"images":[]}`,
+		"/imageApi/webcam/c1/":  `{"images":[` + images[1] + `]}`,
 		"/imageApi/interesting/30": fmt.Sprintf(`{"images":[{"webcamCode":"c1","imageUrl":"http://ashcam/older.jpg","imageTimestamp":%d},
 			{"webcamCode":"gone","imageUrl":"http://ashcam/newer.jpg","imageTimestamp":%d}]}`, unix-2*day, unix-day),
 	}
@@ -222,7 +237,7 @@ func TestCommands(t *testing.T) {
 		alertChannels: map[string]string{"server": "alerts", "other": "nope"},
 		digests:       map[string]digest{"server": {Channel: "digest", Hour: 8}},
 		follows:       map[string]follow{"here": {Guild: "server", Name: "Cam [c3]", Minutes: 30}, "there": {Guild: "other"}},
-		daylit:        map[string]daylit{},
+		sights:        map[string]sight{},
 		scores:        map[string]map[string]score{"server": {"ann": {2, 5}, "bob": {4, 4}, "cy": {2, 3}, "dan": {0, 1}}, "other": {"dee": {9, 9}}},
 	}
 	snap, err := load(ctx, b.client, nil)
@@ -237,6 +252,7 @@ func TestCommands(t *testing.T) {
 		t.Error("got no error for a 404")
 	}
 	at := func(format string, ago int64) string { return fmt.Sprintf(format, unix-ago) }
+	b.rate(ctx, snap)
 
 	// A command is written as it is typed: its name, then the volcano or the
 	// options it takes.
@@ -321,8 +337,12 @@ func TestCommands(t *testing.T) {
 		quizzed := &snapshot{volcanoes: snap.volcanoes[:4], webcams: map[string][]ashcam.Webcam{}}
 		for i, picture := range pictures {
 			code := fmt.Sprint("quiz", answer, i)
-			quizzed.webcams[snap.volcanoes[i].VNum] = []ashcam.Webcam{{Code: code, NewestImage: ashcam.Image{ID: 1, URL: "http://ashcam/" + picture + ".jpg"}}}
+			quizzed.webcams[snap.volcanoes[i].VNum] = []ashcam.Webcam{{
+				Code: code, CurrentThumbImageURL: "http://ashcam/thumb-" + picture + ".jpg",
+				NewestImage: ashcam.Image{URL: "http://ashcam/" + picture + ".jpg", Time: time.Now()},
+			}}
 		}
+		b.rate(ctx, quizzed)
 		r, err := b.quiz(ctx, quizzed)
 		if err != nil {
 			t.Fatal(err)
@@ -343,7 +363,7 @@ func TestCommands(t *testing.T) {
 		check(t, "timelapse of c3", reply{files: []*discordgo.File{{Name: "timelapse.gif", Reader: animation}}}, "timelapse.gif, 20 frames of (400,300)")
 	}
 
-	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{b.digest(ctx, snap)}},
+	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{b.digest(snap)}},
 		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c1]", "http://ashcam/c1.jpg", "!vona/3")
 
 	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
@@ -356,7 +376,7 @@ func TestCommands(t *testing.T) {
 	// The newest image of c1 is clear, c2 was last clear 16 hours ago, and c3
 	// has nothing better than its newest image.
 	embeds := webcamEmbeds(snap.webcams["3"], 0)
-	b.brighten(ctx, snap, append(embeds, &discordgo.MessageEmbed{}))
+	b.brighten(snap, append(embeds, &discordgo.MessageEmbed{}))
 	for _, e := range embeds {
 		want := map[string]string{"Cam [c1]": at("http://ashcam/c1.jpg %d", hour), "Cam [c2]": at("http://ashcam/clear.jpg %d", 16*hour), "Cam [c3]": at("http://ashcam/c3.jpg %d", 1800)}[e.Title]
 		taken, _ := time.Parse(time.RFC3339, e.Timestamp)
@@ -364,34 +384,137 @@ func TestCommands(t *testing.T) {
 			t.Errorf("%s: got image %s, want %s", e.Title, got, want)
 		}
 	}
-	// What was found is kept until the webcam has a new image.
-	c2 := snap.webcams["3"][2]
-	b.daylit["c2"] = daylit{URL: "kept", Detail: 1}
-	if img, _ := b.daylight(ctx, c2); img.URL != "kept" {
-		t.Errorf("got %s, want the image found before", img.URL)
+	// Of the last day of c2, one image every two hours was rated: the ones that
+	// take over from the clear one as it gets too old are kept.
+	urls := func(code string) (kept []string) {
+		for _, v := range b.sights[code].Best {
+			kept = append(kept, strings.TrimPrefix(v.URL, "http://ashcam/"))
+		}
+		return kept
 	}
-	b.daylit["c2"] = daylit{Newest: 9, URL: "stale", Detail: 1}
-	if img, detail := b.daylight(ctx, c2); img.URL != "http://ashcam/clear.jpg" || detail < clear {
-		t.Errorf("got %s, want a new look for a new image", img.URL)
+	if got := urls("c2"); !slices.Equal(got, []string{"clear.jpg", "foggy.jpg", "bright.jpg", "c2.jpg"}) {
+		t.Errorf("got %v kept of c2", got)
 	}
-	// A new image within two hours of the last look only competes with what that look found.
-	b.daylit["c2"] = daylit{Newest: 9, URL: "found", Detail: 5, Scanned: time.Now().Add(-time.Hour)}
-	if img, detail := b.daylight(ctx, c2); img.URL != "found" || detail != 5 {
-		t.Errorf("got %s %v, want the image of the last look", img.URL, detail)
+	if shows := b.sights["c2"].Best; shows[0].Detail < clear || shows[1].Detail <= 1 || shows[1].Detail >= clear || shows[2].Detail != 1 || shows[3].Detail != 0 {
+		t.Errorf("got %+v as what the images of c2 show", shows)
 	}
-	if img, detail := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || detail != 0 {
-		t.Errorf("got %s %v for a webcam without a bright image", img.URL, detail)
+	if shows := b.sights["c1"].Best; len(shows) != 1 || shows[0].Detail < 40 || shows[0].Detail > 44 {
+		t.Errorf("got %+v as what c1 shows, want its thumbnail rated like its image, 41", shows)
+	}
+	c1, c2 := snap.webcams["3"][1], snap.webcams["3"][2]
+	if img, shows := b.daylight(snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || shows != 0 {
+		t.Errorf("got %s %v for a webcam without a bright image", img.URL, shows)
+	}
+	if img, shows := b.daylight(ashcam.Webcam{Code: "new", NewestImage: ashcam.Image{URL: "newest"}}); img.URL != "newest" || shows != 0 {
+		t.Errorf("got %s %v for a webcam never rated", img.URL, shows)
 	}
 
-	// What was found is saved for the next run.
-	var saved map[string]daylit
-	if data, _ := os.ReadFile(daylitFile); json.Unmarshal(data, &saved) != nil || saved["c2"].URL != "found" || !saved["c2"].Scanned.Equal(b.daylit["c2"].Scanned) || saved["c1"].URL != "http://ashcam/c1.jpg" {
+	// The medium version of a lit image is kept as a frame, and what was seen is
+	// saved for the next run.
+	frame := filepath.Join(framesDir, "c1", at("%d.jpg", hour))
+	if names, _ := filepath.Glob(filepath.Join(framesDir, "*", "*")); !slices.Equal(names, []string{frame}) {
+		t.Errorf("got the frames %v, want %s", names, frame)
+	}
+	var saved map[string]sight
+	if data, _ := os.ReadFile(sightsFile); json.Unmarshal(data, &saved) != nil || len(saved) != len(b.sights) || saved["c2"].Best[0].URL != "http://ashcam/clear.jpg" ||
+		saved["c2"].Newest != "http://ashcam/c2.jpg" || !saved["c1"].Framed.Equal(c1.NewestImage.Time) {
 		t.Errorf("got %+v saved, want what the bot holds", saved)
 	}
 
-	b1 := snap.catalog[slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "b1" })]
-	if img, detail := b.daylight(ctx, b1); img.URL != "http://ashcam/foggy.jpg" || detail <= 0 || detail >= clear {
-		t.Errorf("got %s %v, want the foggy image of a webcam without a clear one", img.URL, detail)
+	// A webcam is only looked at again for a new image, which is then all that
+	// is downloaded: USGS is down for the rest.
+	usgsUp := httpClient.Transport
+	var asking sync.Mutex
+	var asked []string
+	httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		asking.Lock()
+		asked = append(asked, r.URL.Path)
+		asking.Unlock()
+		if !strings.Contains(r.URL.Path, "thumb-") {
+			return nil, errors.New("usgs is down")
+		}
+		return usgsUp.RoundTrip(r)
+	})
+	b.rate(ctx, snap)
+	if len(asked) != 0 {
+		t.Errorf("asked USGS for %v without a new image", asked)
+	}
+	next := *snap
+	next.webcams = map[string][]ashcam.Webcam{"3": slices.Clone(snap.webcams["3"])}
+	for i, name := range []string{"foggy", "clear"} {
+		// c1 was framed an hour ago, and its frames are 72 minutes apart.
+		w := &next.webcams["3"][i+1]
+		w.NewestImage = ashcam.Image{URL: "http://ashcam/" + name + "-new.jpg", Time: time.Now().Add(time.Duration(i) * 13 * time.Minute)}
+		w.CurrentThumbImageURL = "http://ashcam/thumb-" + name + ".jpg"
+	}
+	b.rate(ctx, &next)
+	slices.Sort(asked)
+	if asked = slices.Compact(asked); !slices.Equal(asked, []string{"/medium-c2.jpg", "/thumb-clear.jpg", "/thumb-foggy.jpg"}) {
+		t.Errorf("asked USGS for %v, want the thumbnails of the new images and a frame of c2", asked)
+	}
+	httpClient.Transport = usgsUp
+	// A webcam whose last day can't be listed is left for the next time.
+	b.rate(ctx, &snapshot{webcams: map[string][]ashcam.Webcam{"9": {{Code: "unlisted", CurrentThumbImageURL: "http://ashcam/thumb-foggy.jpg", NewestImage: ashcam.Image{URL: "now", Time: time.Now()}}}}})
+	if seen, ok := b.sights["unlisted"]; ok {
+		t.Errorf("got %+v kept of a webcam whose last day could not be listed", seen)
+	}
+	// Fog does not replace a clear image, a clear image replaces everything.
+	if got := urls("c1"); !slices.Equal(got, []string{"c1.jpg", "foggy-new.jpg"}) {
+		t.Errorf("got %v kept of c1", got)
+	}
+	if got := urls("c2"); !slices.Equal(got, []string{"clear-new.jpg"}) {
+		t.Errorf("got %v kept of c2", got)
+	}
+	if b.sights["c1"].Framed != c1.NewestImage.Time || !b.sights["c2"].Framed.IsZero() {
+		t.Errorf("got %+v, want no new frame: one too soon, one that failed", b.sights)
+	}
+	// Where the sun is known, the frames are spread over the daylight: 30
+	// minutes apart for 10 hours of it.
+	sunny := ashcam.Webcam{
+		Code: "sunny", CurrentThumbImageURL: "http://ashcam/thumb-clear.jpg", CurrentMediumImageURL: "http://ashcam/medium-c1.jpg",
+		NewestImage: ashcam.Image{URL: "now", Time: time.Now()}, Sun: ashcam.Sun{Sunrise: time.Now().Add(-3 * time.Hour), Sunset: time.Now().Add(7 * time.Hour)},
+	}
+	for ago, framed := range map[time.Duration]bool{29 * time.Minute: false, 31 * time.Minute: true} {
+		b.sights["sunny"] = sight{Framed: time.Now().Add(-ago)}
+		b.rate(ctx, &snapshot{webcams: map[string][]ashcam.Webcam{"9": {sunny}}})
+		if got := b.sights["sunny"].Framed.Equal(sunny.NewestImage.Time); got != framed {
+			t.Errorf("got a frame kept %v, %v after the last one", got, ago)
+		}
+	}
+	// The best image of the last day gives way as it gets older than a day.
+	seen := sight{Best: []rated{{URL: "old", Taken: time.Now().Add(-25 * time.Hour), Detail: 30}, {URL: "recent", Taken: time.Now().Add(-time.Hour), Detail: 4}}}
+	b.sights["c2"] = seen
+	if img, shows := b.daylight(c2); img.URL != "recent" || shows != 4 {
+		t.Errorf("got %s %v, want the best image of the last day", img.URL, shows)
+	}
+	seen.add(rated{URL: "black", Taken: time.Now()})
+	if len(seen.Best) != 2 || seen.Best[0].URL != "recent" || seen.Best[1].URL != "black" {
+		t.Errorf("got %+v, want the image older than a day dropped", seen.Best)
+	}
+	seen.add(rated{URL: "busy", Taken: time.Now(), Detail: 40})
+	seen.add(rated{URL: "busier", Taken: time.Now(), Detail: 90})
+	seen.add(rated{URL: "plain", Taken: time.Now(), Detail: clear})
+	if len(seen.Best) != 1 || seen.Best[0].URL != "plain" {
+		t.Errorf("got %+v, want the newest of the clear images", seen.Best)
+	}
+
+	// With twelve frames of the last day, a timelapse asks USGS for nothing. The
+	// frames older than a day are removed, and the one c1 had is of another size.
+	var jpg bytes.Buffer
+	jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 80, 60)), nil)
+	for i := range 14 {
+		os.WriteFile(filepath.Join(framesDir, "c1", at("%d.jpg", int64(i)*2*hour+60)), jpg.Bytes(), 0o600)
+	}
+	down := ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("usgs is down")
+	})}))
+	if animation, err := timelapse(ctx, down, c1); err != nil {
+		t.Error(err)
+	} else {
+		check(t, "timelapse from the frames", reply{files: []*discordgo.File{{Name: "timelapse.gif", Reader: animation}}}, "timelapse.gif, 12 frames of (80,60)")
+	}
+	if names, _ := filepath.Glob(filepath.Join(framesDir, "c1", "*")); len(names) != 13 {
+		t.Errorf("got %d frames left, want the 13 of the last day", len(names))
 	}
 
 	// What ended a context comes back in the error.
@@ -419,7 +542,7 @@ func TestCommands(t *testing.T) {
 		for _, name := range urls {
 			images = append(images, ashcam.Image{URL: "http://ashcam/" + name + ".jpg"})
 		}
-		animation, err := animate(ctx, b.client, images, 10)
+		animation, err := animate(fetch(ctx, b.client, images), 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -584,13 +707,14 @@ func TestLoops(t *testing.T) {
 		b := &bot{
 			logger: zap.NewNop(), client: usgs(t, time.Now().Unix()),
 			alertChannels: map[string]string{}, digests: map[string]digest{}, follows: map[string]follow{},
-			stops: map[string]context.CancelCauseFunc{}, daylit: map[string]daylit{},
+			stops: map[string]context.CancelCauseFunc{}, sights: map[string]sight{},
 		}
 		snap, err := load(t.Context(), b.client, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		b.current.Store(snap)
+		b.rate(t.Context(), snap)
 		return b, &discord{}, snap
 	}
 	loops := map[string]func(*testing.T){
