@@ -1,0 +1,300 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/wazazaby/ashcam-go"
+	"go.uber.org/zap"
+)
+
+const hour, day = 3600, 24 * 3600
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// usgs stands in for HANS, Ashcam and the map service: it answers from bodies
+// keyed by a part of the URL, and like the real ones fails now and then, here
+// on the first request to each URL.
+func usgs(t *testing.T, unix int64) *ashcam.Client {
+	marshal := func(v any) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	var picture, basemap bytes.Buffer
+	jpeg.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 800, 600)), nil)
+	png.Encode(&basemap, image.NewRGBA(image.Rect(0, 0, 1000, 1000)))
+
+	webcam := func(code, vnum string, age, first int64, night, more string) string {
+		return fmt.Sprintf(`{"webcamCode":%[1]q,"webcamName":"Cam [%[1]s]","vnum":%[2]q,"firstImageTimestamp":%[3]d,"lastImageTimestamp":%[4]d,
+			"newestImage":{"imageUrl":"http://ashcam/%[1]s.jpg","imageTimestamp":%[4]d,"isNighttimeInd":%[5]q}%[6]s}`, code, vnum, unix-first, unix-age, night, more)
+	}
+	// Five of the 35 images of the last day are taken at night, and can't be downloaded.
+	var images []string
+	for i := range 35 {
+		name, night := "day", "N"
+		if i%7 == 0 {
+			name, night = "night", "Y"
+		}
+		images = append(images, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d,"isNighttimeInd":%q}`, name, unix-int64(35-i)*600, night))
+	}
+
+	bodies := map[string]string{
+		"/day.jpg":          picture.String(),
+		"/MapServer/export": basemap.String(),
+		"/getMonitoredVolcanoes": marshal([]volcano{
+			{Name: "Zulu", VNum: "1", AlertLevel: "NORMAL", ColorCode: "GREEN"},
+			{Name: "Bravo", VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW", NoticeURL: "http://n/2", SentUnix: unix - 2*hour},
+			{Name: "Charlie", VNum: "3", AlertLevel: "WATCH", ColorCode: "ORANGE", NoticeURL: "http://n/3", Observatory: "AVO", SentUnix: unix - 3*day},
+			{Name: "Delta", VNum: "4", AlertLevel: "WARNING", ColorCode: "RED", NoticeURL: "http://n/4", SentUnix: unix - hour},
+			{Name: "Alpha", VNum: "5", AlertLevel: "NORMAL", ColorCode: "GREEN"},
+			{Name: "A whole region"},
+		}),
+		// On the map of Hawaii, Delta is in the north west corner and Zulu in the middle of the north edge.
+		"/getUSVolcanoes": marshal([]volcanoInfo{
+			{VNum: "1", Name: "Zulu", Elevation: 100, Threat: "Low Threat", Latitude: 21.5, Longitude: -156.4, ImageURL: "http://v/zulu.jpg"},
+			{VNum: "2", Name: "Bravo", Elevation: 4000, Threat: "High Threat", Latitude: 19.4, Longitude: -155.3},
+			{VNum: "3", Name: "Charlie", Elevation: 3000, Threat: "Very High Threat", Region: "Alaska", URL: "http://v/3", Boilerplate: "Charlie is a volcano.", Latitude: 61, Longitude: -153},
+			{VNum: "4", Name: "Delta", Elevation: 5000, Threat: "Very High Threat", URL: "http://v/delta 4", Latitude: 21.5, Longitude: -158.5},
+			{VNum: "5", Name: "Alpha", Elevation: 4000, Threat: "Low Threat", Latitude: 60, Longitude: -150},
+			{VNum: "9", Name: "Unmonitored", Elevation: 6000, Threat: "Very High Threat"},
+		}),
+		"/getVonasWithinLastYear": marshal([]vona{
+			{VNum: "3", Name: "Charlie", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "AVO Charlie YELLOW/ADVISORY - " + strings.Repeat("é", 250), URL: "http://vona/3a", SentUnix: unix - 9*day},
+			{VNum: "3", Name: "Charlie", AlertLevel: "WATCH", ColorCode: "ORANGE", Synopsis: "AVO Charlie ORANGE/WATCH - Lava flows.", URL: "http://vona/3b", SentUnix: unix - 3*day},
+			{VNum: "2", Name: "Bravo", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "HVO Bravo YELLOW/ADVISORY - Unrest.", URL: "http://vona/2", SentUnix: unix - 2*hour},
+		}),
+		"/getRecentNotices": marshal([]bulletin{
+			{Volcanoes: "Charlie", Type: "Weekly Update", Observatory: "AVO", URL: "http://b/old", SentUnix: unix - 3*day},
+			{Volcanoes: "Bravo", Type: "Daily Update", Observatory: "HVO", URL: "http://b/new", SentUnix: unix - hour},
+		}),
+		"/newestForVolcano/3": `{"noticeTitle":"AVO Weekly","noticeSections":[{"vnum":"9","synopsis":"Not it","summary":"other"},
+			{"vnum":"3","synopsis":"Lava &amp; ash","summary":"<p>Line one<br>two</p><ul><li><b>bold</b>&nbsp;item</li></ul>"}]}`,
+		// Charlie has three fresh webcams, Bravo a stale one that knows its sun.
+		"/webcamApi/webcams": `{"webcams":[` + strings.Join([]string{
+			webcam("c1", "3", hour, 9*day+12*hour, "N", ""),
+			webcam("c2", "3", 600, 2*day, "Y", ""),
+			webcam("c3", "3", 1800, 2*day, "N", `,"clearImageUrl":"http://ashcam/clear.jpg","latitude":61,"longitude":-152`),
+			webcam("b1", "2", 2*day, 9*day, "N", fmt.Sprintf(`,"currentImageUrl":"http://ashcam/now.jpg","latitude":19.5,"longitude":-155.3,
+				"suninfo":{"time_in_unixtime":%d,"civil_twilight_sunrise_unixtime":%d,"civil_twilight_sunset_unixtime":%d}`, unix, unix-3*hour, unix+7*hour)),
+		}, ",") + `]}`,
+		"/imageApi/webcam/c3/": `{"images":[` + strings.Join(images, ",") + `]}`,
+		"/imageApi/webcam/c1/": `{"images":[` + images[1] + `]}`,
+		"/imageApi/interesting/30": fmt.Sprintf(`{"images":[{"webcamCode":"c1","imageUrl":"http://ashcam/older.jpg","imageTimestamp":%d},
+			{"webcamCode":"gone","imageUrl":"http://ashcam/newer.jpg","imageTimestamp":%d}]}`, unix-2*day, unix-day),
+	}
+
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	transport := httpClient.Transport
+	t.Cleanup(func() { httpClient.Transport = transport })
+	httpClient.Transport = retryTransport{roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		first := !seen[r.URL.String()]
+		seen[r.URL.String()] = true
+		mu.Unlock()
+
+		res := &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Header: http.Header{}, Request: r}
+		for part, body := range bodies {
+			if strings.Contains(r.URL.Path, part) {
+				res.StatusCode, res.Body = http.StatusOK, io.NopCloser(strings.NewReader(body))
+			}
+		}
+		if first {
+			res.StatusCode, res.Body = 522, http.NoBody
+		}
+		return res, nil
+	})}
+	return ashcam.NewClient(ashcam.WithBaseURL("http://ashcam"), ashcam.WithHTTPClient(httpClient))
+}
+
+// flat is everything a reply shows, in reading order.
+func flat(r reply) string {
+	parts := []string{r.content}
+	for _, e := range r.embeds {
+		parts = append(parts, e.Title, e.URL, e.Description)
+		for _, f := range e.Fields {
+			parts = append(parts, f.Name+": "+f.Value)
+		}
+		if e.Footer != nil {
+			parts = append(parts, e.Footer.Text)
+		}
+		if e.Image != nil {
+			parts = append(parts, e.Image.URL)
+		}
+	}
+	for _, f := range r.files {
+		shown := f.Name
+		if animation, err := gif.DecodeAll(f.Reader); err == nil {
+			shown = fmt.Sprintf("%s, %d frames of %s", f.Name, len(animation.Image), animation.Image[0].Rect.Size())
+		}
+		parts = append(parts, shown)
+	}
+	components, _ := json.Marshal(r.components)
+	return strings.Join(append(parts, string(components)), "\n")
+}
+
+// check wants each text in the reply, after the one before it, and none of
+// those that start with a "!".
+func check(t *testing.T, name string, r reply, want ...string) {
+	got, from := flat(r), 0
+	for _, text := range want {
+		if absent, ok := strings.CutPrefix(text, "!"); ok {
+			if strings.Contains(got, absent) {
+				t.Errorf("%s: unexpected %q in\n%s", name, absent, got)
+			}
+			continue
+		}
+		idx := strings.Index(got[from:], text)
+		if idx < 0 {
+			t.Errorf("%s: no %q, or not in that order, in\n%s", name, text, got)
+			return
+		}
+		from += idx + len(text)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	ctx, unix := t.Context(), time.Now().Unix()
+	b := &bot{
+		logger:        zap.NewNop(),
+		client:        usgs(t, unix),
+		alertChannels: map[string]string{"server": "alerts", "other": "nope"},
+		digests:       map[string]digest{"server": {Channel: "digest", Hour: 8}},
+		follows:       map[string]follow{"here": {Guild: "server", Name: "Cam [c3]", Minutes: 30}, "there": {Guild: "other"}},
+		scores:        map[string]map[string]score{"server": {"ann": {2, 5}, "bob": {4, 4}, "cy": {2, 3}, "dan": {0, 1}}, "other": {"dee": {9, 9}}},
+	}
+	snap, err := load(ctx, b.client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := getJSON[[]vona](ctx, "http://usgs/missing"); err == nil {
+		t.Error("got no error for a 404")
+	}
+	at := func(format string, ago int64) string { return fmt.Sprintf(format, unix-ago) }
+
+	// A command is written as it is typed: its name, then the volcano or the
+	// options it takes.
+	tests := map[string][]string{
+		"status": {
+			"Elevated volcanoes", at("🟡 **Bravo**: [ADVISORY / YELLOW](http://n/2), <t:%d:R>\n🟠 **Charlie**", 2*hour),
+			"🔴 **Delta**", "🟢 2 other monitored volcanoes are quiet.", "!Alpha", "!region",
+		},
+		"volcano 3": {
+			"Charlie\nhttp://v/3\nCharlie is a volcano.", "Status: 🟠 [WATCH / ORANGE](http://n/3)", "Elevation: 3000 m",
+			"Region: Alaska", "Threat: Very High Threat", "AVO, live from Cam [c3]", "http://ashcam/c3.jpg",
+		},
+		"volcano zulu":        {"Zulu", "Status: 🟢 NORMAL / GREEN", "Elevation: 100 m", "Threat: Low Threat", "http://v/zulu.jpg", "!Region", "!live from"},
+		"volcano nope":        {"I don't know that volcano"},
+		"random":              {"Charlie"},
+		"webcam CHARLIE":      {"Cam [c3]", "http://ashcam/c3.jpg", "Cam [c1]", "Cam [c2]", "!Cam [b1]"},
+		"webcam 2":            {"I have nothing to show for Bravo here"},
+		"webcams 3":           {"Cam [c3]", "!Cam [c1]\n", "Pick a webcam", `"value":"c3"`, `"default":true`, `"value":"c1"`, `"default":false`, `"value":"c2"`},
+		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], now", "http://ashcam/c3.jpg"},
+		"compare 2":           {"I have nothing to show for Bravo here"},
+		"timelapse 3":         {"Cam [c3]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 20 frames of (400,300)"},
+		"month 3":             {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
+		"notice 3":            {"Charlie\nhttp://n/3\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
+		"notice 5":            {"I have nothing to show for Alpha here"},
+		"history 5":           {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN."},
+		"activity":            {"gone", "http://ashcam/newer.jpg", "Cam [c1]", "http://ashcam/older.jpg"},
+		"quiz":                {"Too few volcanoes have a recent image"},
+		"leaderboard":         {"**Quiz leaderboard**\n🥇 <@bob>: 4 right out of 4\n🥈 <@cy>: 2 right out of 3\n🥉 <@ann>: 2 right out of 5\n4. <@dan>: 0 right out of 1", "!dee"},
+		"tallest":             {"**1. [Unmonitored]()**, 6000 m", "**2. [Delta](http://v/delta%204)**, 5000 m", "**3. [Alpha]", "**4. [Bravo]", "**6. [Zulu]"},
+		"bulletins":           {"Observatory bulletins, last 7 days", at("<t:%d:f> **[Daily Update](http://b/new)**, HVO\nBravo\n\n", hour), "**[Weekly Update](http://b/old)**, AVO\nCharlie"},
+		"bulletins days=1":    {"last 1 days", "Daily Update", "!Weekly Update"},
+		"map":                 {"Monitored volcanoes, Hawaii", "**1.** 🟡 **Bravo**: [ADVISORY / YELLOW]", "**2.** 🔴 **Delta**", "!Charlie", "map.jpg"},
+		"map region=Alaska":   {"Monitored volcanoes, Alaska", "**1.** 🟠 **Charlie**", "!Delta"},
+		"nearby 5":            {"USGS has no located webcam within 100 km of Alpha."},
+		"nearby 5 radius=200": {"Webcams within 200 km of Alpha", "**Cam [c3]**, 1", " km, last image <t:", "Live from Cam [c3]", "!Cam [c1]"},
+		"nearby 2":            {"Webcams within 100 km of Bravo", at("**[Cam (b1)](http://ashcam/now.jpg)**, 11 km, last image <t:%d:R>", 2*day), "!Live from"},
+		"follows": {
+			"Alert level changes are posted in <#alerts>.\nThe digest is posted in <#digest> every day at 08:00 UTC.\n",
+			"**Cam [c3]** is followed in <#here>, 30 minutes apart at least.", "!there", "!nope",
+		},
+		"threat": {
+			"**Very High Threat**, with where they stand today\n🟠 Charlie\n🔴 Delta\nUnmonitored\n\n**High Threat**: 1 volcanoes\n",
+			"**Low Threat**: 2 volcanoes\n**Very Low Threat**: 0 volcanoes",
+		},
+		"eruptions": {
+			"🔴 Delta, WARNING / RED\nhttp://n/4\n" + at("Since <t:%d:R>.", hour), "🟠 Charlie, WATCH / ORANGE\nhttp://n/3\nLava flows.\nLive from Cam [c3]", "!Bravo",
+		},
+		"history 3": {
+			"Charlie over the last year", at("🟠 <t:%d:D> **[WATCH / ORANGE](http://vona/3b)**\nLava flows.\n\n🟡", 3*day),
+			"\n" + strings.Repeat("é", 200) + "…\n", "2 notices for aviation in the last year, the 2 newest shown", "!Unrest",
+		},
+		"sun 2": {
+			"The sun at Bravo", "☀️ It is day at Bravo.", at("Next sunrise: <t:%d:t>", -21*hour), at("Next sunset: <t:%d:t>", -7*hour),
+			"Daylight: 10 h 00 min", "Civil twilight, seen from Cam [b1]",
+		},
+		"sun 3": {"I have nothing to show for Charlie here"},
+	}
+	for typed, want := range tests {
+		fields := strings.Fields(typed)
+		data := discordgo.ApplicationCommandInteractionData{Name: fields[0]}
+		for _, field := range fields[1:] {
+			option := &discordgo.ApplicationCommandInteractionDataOption{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: field}
+			if name, value, ok := strings.Cut(field, "="); ok {
+				option.Name, option.Value = name, value
+				if n, err := strconv.ParseFloat(value, 64); err == nil {
+					option.Type, option.Value = discordgo.ApplicationCommandOptionInteger, n
+				}
+			}
+			data.Options = append(data.Options, option)
+		}
+		r, err := b.answer(ctx, nil, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionApplicationCommand, GuildID: "server", Data: data}}, snap)
+		if err != nil {
+			t.Errorf("%s: %v", typed, err)
+		}
+		check(t, typed, r, want...)
+	}
+
+	notices, _ := vonas(ctx)
+	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{digestEmbed(snap, notices)}},
+		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Live from Cam [c3]", "!vona/3")
+
+	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
+	old := &snapshot{volcanoes: []volcano{
+		{VNum: "3", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, {VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, {VNum: "4", AlertLevel: "WATCH", ColorCode: "RED"},
+	}}
+	check(t, "alerts", reply{embeds: alertEmbeds(old, snap)},
+		"🟠 Charlie is now WATCH / ORANGE\nhttp://n/3\nIt was ADVISORY / YELLOW.\nhttp://ashcam/c3.jpg", "🔴 Delta is now WARNING / RED\nhttp://n/4\nIt was WATCH / RED.", "!Bravo", "!Alpha")
+
+	// The API flags the afternoon as night, the sun of the webcam knows better.
+	cam, _ := snap.sunWebcam(snap.volcanoes[1])
+	for age, night := range map[int64]bool{0: false, 2 * hour: false, 4 * hour: true, 16 * hour: true, 18 * hour: false} {
+		cam.NewestImage = ashcam.Image{Time: time.Unix(unix-age, 0), TimeOfDay: ashcam.Night}
+		if atNight(cam) != night {
+			t.Errorf("image taken %d hours ago: got night %t", age/hour, !night)
+		}
+	}
+
+	drawn, _, err := volcanoMap(ctx, b.client, snap, "Hawaii")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _ := jpeg.Decode(drawn)
+	// The dot of Delta, the box of its number, the dot of Zulu, and nothing.
+	for at, want := range map[image.Point][3]int{{1, 1}: {231, 76, 60}, {24, 7}: {255, 255, 255}, {500, 1}: {46, 204, 113}, {300, 300}: {}} {
+		r, g, b, _ := decoded.At(at.X, at.Y).RGBA()
+		for i, got := range [3]int{int(r >> 8), int(g >> 8), int(b >> 8)} {
+			if got < want[i]-60 || got > want[i]+60 {
+				t.Errorf("got color %d %d %d at %s on the map, want %v", r>>8, g>>8, b>>8, at, want)
+			}
+		}
+	}
+}
