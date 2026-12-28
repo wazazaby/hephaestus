@@ -212,7 +212,7 @@ func TestCommands(t *testing.T) {
 		daylit:        map[string]daylit{},
 		scores:        map[string]map[string]score{"server": {"ann": {2, 5}, "bob": {4, 4}, "cy": {2, 3}, "dan": {0, 1}}, "other": {"dee": {9, 9}}},
 	}
-	snap, err := load(ctx, b.client)
+	snap, err := load(ctx, b.client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestCommands(t *testing.T) {
 		check(t, typed, r, want...)
 	}
 
-	notices, _ := vonas(ctx)
+	notices := snap.notices
 	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{digestEmbed(snap, notices)}},
 		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c3]", "!vona/3")
 
@@ -343,12 +343,24 @@ func TestCommands(t *testing.T) {
 		t.Errorf("got %s %t, want the foggy image of a webcam without a clear one", img.URL, ok)
 	}
 
-	// The API flags the afternoon as night, the sun of the webcam knows better.
-	cam, _ := snap.sunWebcam(snap.volcanoes[1])
-	for age, night := range map[int64]bool{0: false, 2 * hour: false, 4 * hour: true, 16 * hour: true, 18 * hour: false} {
-		cam.NewestImage = ashcam.Image{Time: time.Unix(unix-age, 0), TimeOfDay: ashcam.Night}
-		if atNight(cam) != night {
-			t.Errorf("image taken %d hours ago: got night %t", age/hour, !night)
+	// The facts about the volcanoes are only asked for once.
+	delete(snap.infos, "9")
+	if again, err := load(ctx, b.client, snap); err != nil || len(again.infos) != 5 || len(again.notices) != 3 || again.notices[0].URL != "http://vona/2" {
+		t.Errorf("got %v on a reload, want the infos of the snapshot before and the notices newest first", err)
+	}
+
+	// Black frames are left out of a GIF that has two others, which are here of another size.
+	for want, urls := range map[int][]string{2: {"day", "bright", "clear"}, 1: {"day", "bright"}} {
+		var images []ashcam.Image
+		for _, name := range urls {
+			images = append(images, ashcam.Image{URL: "http://ashcam/" + name + ".jpg"})
+		}
+		animation, err := animate(ctx, b.client, images, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded, _ := gif.DecodeAll(animation); len(decoded.Image) != want {
+			t.Errorf("got %d frames out of %v, want %d", len(decoded.Image), urls, want)
 		}
 	}
 

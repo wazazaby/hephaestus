@@ -61,12 +61,7 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 		return bytes.NewBuffer(cached.(cachedGIF).data), nil
 	}
 
-	// The sunset the API gives can be the one before the sunrise.
-	daylight := w.Sun.Sunset.Sub(w.Sun.Sunrise) % (24 * time.Hour)
-	if daylight < 0 {
-		daylight += 24 * time.Hour
-	}
-	midday := w.Sun.Sunrise.Add(daylight / 2)
+	midday := w.Sun.Sunrise.Add(w.Sun.Daylight() / 2)
 	if w.Sun.Sunrise.IsZero() {
 		midday = time.Now()
 	}
@@ -107,11 +102,36 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 	return animation, nil
 }
 
+// detail is how much a pixel of a picture differs from its neighbors, 0 for a
+// black picture: fog is around 5 and a clear view above 12.
+func detail(picture image.Image) float64 {
+	const step = 8
+	gray := func(x, y int) int {
+		red, green, blue, _ := picture.At(x, y).RGBA()
+		return int((299*red + 587*green + 114*blue) / 1000 >> 8)
+	}
+	var brightness, differences, pixels int
+	bounds := picture.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y-step; y += step {
+		for x := bounds.Min.X; x < bounds.Max.X-step; x += step {
+			here, right, below := gray(x, y), gray(x+step, y), gray(x, y+step)
+			brightness += here
+			differences += max(here-right, right-here) + max(here-below, below-here)
+			pixels++
+		}
+	}
+	if brightness/pixels < minBrightness {
+		return 0
+	}
+	// A bright picture always beats a black one.
+	return float64(differences)/float64(pixels) + 1
+}
+
 // animate downloads images and turns them into a GIF, delay hundredths of a
 // second apart.
 func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, delay int) (*bytes.Buffer, error) {
 	const maxWidth = 400
-	frames := make([]*image.Paletted, len(images))
+	frames, black := make([]*image.Paletted, len(images)), make([]bool, len(images))
 	slots := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, img := range images {
@@ -126,6 +146,7 @@ func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, 
 			if err != nil {
 				return
 			}
+			black[i] = detail(decoded) == 0
 			// Every image the JPEG decoder returns has the typed accessors, which
 			// don't allocate a color per pixel.
 			src := decoded.(image.RGBA64Image)
@@ -146,10 +167,21 @@ func animate(ctx context.Context, client *ashcam.Client, images []ashcam.Image, 
 	}
 	wg.Wait()
 
+	// Black frames, the night ones USGS did not flag, are only kept when there
+	// is nothing else.
+	lit := 0
+	for i, frame := range frames {
+		if frame != nil && !black[i] {
+			lit++
+		}
+	}
 	// A frame that failed to download is skipped, and so is one of another
 	// size, which the GIF encoder refuses.
 	var out gif.GIF
-	for _, frame := range frames {
+	for i, frame := range frames {
+		if black[i] && lit >= 2 {
+			continue
+		}
 		if frame != nil && (len(out.Image) == 0 || frame.Rect == out.Image[0].Rect) {
 			out.Image = append(out.Image, frame)
 			out.Delay = append(out.Delay, delay)

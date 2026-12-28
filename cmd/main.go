@@ -44,7 +44,7 @@ func main() {
 		stops:         map[string]context.CancelFunc{},
 	}
 
-	snap, err := load(ctx, b.client)
+	snap, err := load(ctx, b.client, nil)
 	for err != nil {
 		logger.Warn("unable to load volcanoes, retrying", zap.Error(err))
 		select {
@@ -52,7 +52,7 @@ func main() {
 			return
 		case <-time.After(10 * time.Second):
 		}
-		snap, err = load(ctx, b.client)
+		snap, err = load(ctx, b.client, nil)
 	}
 	b.current.Store(snap)
 	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))

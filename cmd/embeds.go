@@ -247,11 +247,7 @@ func sunEmbed(v volcano, w ashcam.Webcam) *discordgo.MessageEmbed {
 		}
 		return fmt.Sprintf("<t:%d:t>, <t:%d:R>", t.Unix(), t.Unix())
 	}
-	// The sunset the API gives can be the one before the sunrise.
-	daylight := w.Sun.Sunset.Sub(w.Sun.Sunrise) % (24 * time.Hour)
-	if daylight < 0 {
-		daylight += 24 * time.Hour
-	}
+	daylight := w.Sun.Daylight()
 
 	description := "🌙 It is night at " + v.Name + "."
 	if w.Sun.TimeOfDay() == ashcam.Day {

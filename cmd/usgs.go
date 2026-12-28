@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wazazaby/ashcam-go"
@@ -60,13 +61,6 @@ type vona struct {
 	SentUnix   int64  `json:"sent_unixtime"`
 }
 
-// vonas returns the notices of the last year, newest first.
-func vonas(ctx context.Context) ([]vona, error) {
-	notices, err := getJSON[[]vona](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getVonasWithinLastYear")
-	slices.SortFunc(notices, func(a, b vona) int { return cmp.Compare(b.SentUnix, a.SentUnix) })
-	return notices, err
-}
-
 // synopsis is what a notice says, without the observatory, volcano and level
 // it starts with.
 func (n vona) synopsis() string {
@@ -97,7 +91,9 @@ func rank(colorCode string) int {
 type snapshot struct {
 	volcanoes []volcano
 	// infos holds the facts about every US volcano, keyed by volcano number.
-	infos   map[string]volcanoInfo
+	infos map[string]volcanoInfo
+	// notices holds the notices of the last year, newest first.
+	notices []vona
 	catalog []ashcam.Webcam
 	// webcams holds the webcams with an image from the last 24 hours, keyed by
 	// volcano number, daytime and newest images first.
@@ -137,14 +133,6 @@ func (s *snapshot) sunWebcam(v volcano) (ashcam.Webcam, bool) {
 // withWebcams returns the volcanoes that have a recent webcam image.
 func (s *snapshot) withWebcams() []volcano {
 	return slices.DeleteFunc(slices.Clone(s.volcanoes), func(v volcano) bool { return len(s.webcams[v.VNum]) == 0 })
-}
-
-// atNight reports whether the newest image of a webcam was taken at night.
-// The API flags afternoon images as night, the sun of the webcam knows better.
-func atNight(w ashcam.Webcam) bool {
-	sun := w.Sun
-	sun.Time = w.NewestImage.Time
-	return cmp.Or(sun.TimeOfDay(), w.NewestImage.TimeOfDay) == ashcam.Night
 }
 
 func hasClearImage(w ashcam.Webcam) bool { return w.ClearImageURL != "" }
@@ -192,34 +180,52 @@ func getJSON[T any](ctx context.Context, url string) (T, error) {
 	return v, nil
 }
 
-func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
-	volcanoes, err := getJSON[[]volcano](ctx, hansURL+"/getMonitoredVolcanoes")
-	if err != nil {
+// load asks USGS for everything a snapshot holds. The facts about the
+// volcanoes don't change, they are taken from the snapshot before when there is one.
+func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, error) {
+	var (
+		volcanoes                                   []volcano
+		us                                          []volcanoInfo
+		catalog                                     []ashcam.Webcam
+		notices                                     []vona
+		volcanoesErr, usErr, catalogErr, noticesErr error
+		wg                                          sync.WaitGroup
+	)
+	wg.Go(func() { volcanoes, volcanoesErr = getJSON[[]volcano](ctx, hansURL+"/getMonitoredVolcanoes") })
+	wg.Go(func() {
+		notices, noticesErr = getJSON[[]vona](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getVonasWithinLastYear")
+	})
+	wg.Go(func() {
+		if catalog, catalogErr = cams.Webcams(ctx); catalogErr != nil {
+			catalogErr = fmt.Errorf("unable to get webcams, err: %w", catalogErr)
+		}
+	})
+	if old == nil {
+		wg.Go(func() { us, usErr = getJSON[[]volcanoInfo](ctx, hansURL+"/getUSVolcanoes") })
+	}
+	wg.Wait()
+	if err := cmp.Or(volcanoesErr, usErr, catalogErr, noticesErr); err != nil {
 		return nil, err
 	}
+
 	// HANS also lists whole regions, which have no volcano number.
 	volcanoes = slices.DeleteFunc(volcanoes, func(v volcano) bool { return v.VNum == "" })
 	slices.SortFunc(volcanoes, func(a, b volcano) int { return cmp.Compare(a.Name, b.Name) })
-
-	us, err := getJSON[[]volcanoInfo](ctx, hansURL+"/getUSVolcanoes")
-	if err != nil {
-		return nil, err
-	}
+	slices.SortFunc(notices, func(a, b vona) int { return cmp.Compare(b.SentUnix, a.SentUnix) })
 	infos := make(map[string]volcanoInfo, len(us))
 	for _, info := range us {
 		infos[info.VNum] = info
 	}
-
-	catalog, err := cams.Webcams(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get webcams, err: %w", err)
+	if old != nil {
+		infos = old.infos
 	}
+
 	names := make(map[string]string, len(catalog))
 	for _, w := range catalog {
 		names[w.Code] = w.Name
 	}
 	night := func(w ashcam.Webcam) int {
-		if atNight(w) {
+		if w.NewestImage.TimeOfDay == ashcam.Night {
 			return 1
 		}
 		return 0
@@ -236,5 +242,5 @@ func load(ctx context.Context, cams *ashcam.Client) (*snapshot, error) {
 		webcams[v.VNum] = fresh
 	}
 
-	return &snapshot{volcanoes: volcanoes, infos: infos, catalog: catalog, webcams: webcams, names: names}, nil
+	return &snapshot{volcanoes: volcanoes, infos: infos, notices: notices, catalog: catalog, webcams: webcams, names: names}, nil
 }

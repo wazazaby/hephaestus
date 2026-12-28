@@ -334,11 +334,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	case data.Name == "tallest":
 		return reply{embeds: []*discordgo.MessageEmbed{tallestEmbed(snap)}}, nil
 	case data.Name == "eruptions":
-		notices, err := vonas(ctx)
-		if err != nil {
-			return reply{}, err
-		}
-		embeds := eruptionEmbeds(snap, notices)
+		embeds := eruptionEmbeds(snap, snap.notices)
 		if len(embeds) == 0 {
 			return reply{content: "No volcano is at ORANGE or RED right now, `/status` lists the ones above normal."}, nil
 		}
@@ -452,11 +448,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		w, _ := snap.sunWebcam(v)
 		return reply{embeds: []*discordgo.MessageEmbed{sunEmbed(v, w)}}, nil
 	case "history":
-		notices, err := vonas(ctx)
-		if err != nil {
-			return reply{}, err
-		}
-		return reply{embeds: []*discordgo.MessageEmbed{historyEmbed(v, snap.infos[v.VNum], notices)}}, nil
+		return reply{embeds: []*discordgo.MessageEmbed{historyEmbed(v, snap.infos[v.VNum], snap.notices)}}, nil
 	case "nearby":
 		info := snap.infos[v.VNum]
 		radius := 100.0
@@ -527,6 +519,19 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
+// look downloads an image and returns its [detail], 0 when it can't.
+func (b *bot) look(ctx context.Context, img ashcam.Image) float64 {
+	data, err := b.client.Download(ctx, img.URL)
+	if err != nil {
+		return 0
+	}
+	picture, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return 0
+	}
+	return detail(picture)
+}
+
 // daylight returns the image of the last 24 hours of a webcam that shows the
 // most, and whether one shows anything: night images are black, which USGS
 // can't tell for the webcams it has no coordinates of, and fog hides the rest.
@@ -538,40 +543,8 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 		return known.image, known.detail > 0
 	}
 
-	// detail is how much a pixel differs from its neighbors, 0 for a black
-	// image: fog is around 5 and a clear view above 12.
-	detail := func(img ashcam.Image) float64 {
-		data, err := b.client.Download(ctx, img.URL)
-		if err != nil {
-			return 0
-		}
-		picture, err := jpeg.Decode(bytes.NewReader(data))
-		if err != nil {
-			return 0
-		}
-		const step = 8
-		gray := func(x, y int) int {
-			red, green, blue, _ := picture.At(x, y).RGBA()
-			return int((299*red + 587*green + 114*blue) / 1000 >> 8)
-		}
-		var brightness, differences, pixels int
-		bounds := picture.Bounds()
-		for y := bounds.Min.Y; y < bounds.Max.Y-step; y += step {
-			for x := bounds.Min.X; x < bounds.Max.X-step; x += step {
-				here, right, below := gray(x, y), gray(x+step, y), gray(x, y+step)
-				brightness += here
-				differences += max(here-right, right-here) + max(here-below, below-here)
-				pixels++
-			}
-		}
-		if brightness/pixels < minBrightness {
-			return 0
-		}
-		// A bright image always beats a black one.
-		return float64(differences)/float64(pixels) + 1
-	}
 	const clear = 12
-	best, image, scanned := detail(w.NewestImage), w.NewestImage, known.scanned
+	best, image, scanned := b.look(ctx, w.NewestImage), w.NewestImage, known.scanned
 	switch {
 	case best >= clear:
 	// The images in between were looked at already.
@@ -593,7 +566,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 				continue
 			}
 			last = img.Time
-			if d := detail(img); d > best {
+			if d := b.look(ctx, img); d > best {
 				best, image = d, img
 			}
 			if best >= clear {
@@ -741,12 +714,8 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 	}
 	if o, ok := option(data, "channel"); ok {
 		d.Channel = o.ChannelValue(nil).ID
-		notices, err := vonas(ctx)
-		if err != nil {
-			return "USGS is not answering right now, try again in a bit."
-		}
 		// Posting one right away proves the bot can write there.
-		embed := digestEmbed(snap, notices)
+		embed := digestEmbed(snap, snap.notices)
 		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
 		if _, err := s.ChannelMessageSendEmbed(d.Channel, embed); err != nil {
 			return "I can't post in <#" + d.Channel + ">, give me access to it first."
@@ -778,13 +747,8 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 			continue
 		}
 
-		notices, err := vonas(ctx)
-		if err != nil {
-			b.logger.Error("unable to get notices for the digest", zap.Error(err))
-			continue
-		}
 		snap := b.current.Load()
-		embed := digestEmbed(snap, notices)
+		embed := digestEmbed(snap, snap.notices)
 		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
 		for guild, d := range due {
 			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed); err != nil {
@@ -880,33 +844,41 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 	return content
 }
 
-// startFollow posts the new images of a webcam in a channel until its entry
-// in b.stops is called. b.mu must be held.
+// startFollow posts the new images of a webcam in a channel, as the snapshots
+// bring them, until its entry in b.stops is called. b.mu must be held.
 func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel string, f follow) {
 	ctx, b.stops[channel] = context.WithCancel(ctx)
+	newest := func() ashcam.Image {
+		snap := b.current.Load()
+		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == f.Webcam })
+		if idx < 0 {
+			return ashcam.Image{}
+		}
+		return snap.catalog[idx].NewestImage
+	}
 	go func() {
 		var posted time.Time
-		// A watch ends when its first check fails, it is then started again.
-		for ctx.Err() == nil {
-			for img, err := range b.client.Watch(ctx, f.Webcam, time.Minute) {
-				if err != nil {
-					b.logger.Warn("unable to check followed webcam", zap.String("webcam", f.Webcam), zap.Error(err))
-					continue
-				}
-				// Night images are mostly black.
-				if time.Since(posted) < time.Duration(f.Minutes)*time.Minute || img.TimeOfDay == ashcam.Night {
-					continue
-				}
-				if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img)); err != nil {
-					b.logger.Error("unable to post followed image", zap.String("channel", channel), zap.Error(err))
-					continue
-				}
-				posted = time.Now()
-			}
+		seen := newest().ID
+		for {
 			select {
 			case <-ctx.Done():
+				return
 			case <-time.After(time.Minute):
 			}
+			img := newest()
+			if img.ID == seen || time.Since(posted) < time.Duration(f.Minutes)*time.Minute {
+				continue
+			}
+			seen = img.ID
+			// Night images are black.
+			if b.look(ctx, img) == 0 {
+				continue
+			}
+			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img)); err != nil {
+				b.logger.Error("unable to post followed image", zap.String("channel", channel), zap.Error(err))
+				continue
+			}
+			posted = time.Now()
 		}
 	}()
 }
@@ -915,7 +887,7 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 // changes in the channels subscribed with /alerts.
 func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 	for range time.Tick(5 * time.Minute) {
-		snap, err := load(ctx, b.client)
+		snap, err := load(ctx, b.client, b.current.Load())
 		if err != nil {
 			b.logger.Error("unable to refresh volcanoes", zap.Error(err))
 			continue
