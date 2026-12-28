@@ -23,8 +23,8 @@ github.com/stretchr/testify v1.8.0 h1:pSgiaMZlXftHpm5L7V1+rVB+AZJydKsMxsQBIJw4PK
 github.com/stretchr/testify v1.8.0/go.mod h1:yNjHg4UonilssWZ8iaSj1OCr/vHnekPRkoO+kdMU+MU=
 github.com/vrischmann/envconfig v1.3.0 h1:4XIvQTXznxmWMnjouj0ST5lFo/WAYf5Exgl3x82crEk=
 github.com/vrischmann/envconfig v1.3.0/go.mod h1:bbvxFYJdRSpXrhS63mBFtKJzkDiNkyArOLXtY6q0kuI=
-github.com/wazazaby/ashcam-go v0.2.1 h1:hCSFSlD0DHC7105/U1gfr2nFo4mfT3h7IJjGvYTT2FU=
-github.com/wazazaby/ashcam-go v0.2.1/go.mod h1:zk6r1BayvrNQSAGdLtqw4W+IRWB+c/a88cssQ9b3CuM=
+github.com/wazazaby/ashcam-go v0.2.2 h1:BxRTdXY/vI8jUzPijfHKGg+GtVGzUZt73ZSc76+usKg=
+github.com/wazazaby/ashcam-go v0.2.2/go.mod h1:zk6r1BayvrNQSAGdLtqw4W+IRWB+c/a88cssQ9b3CuM=
 go.uber.org/atomic v1.7.0 h1:ADUqmZGgLDDfbSL9ZmPxKTybcoEYHgpYfELNoN+7hsw=
 go.uber.org/atomic v1.7.0/go.mod h1:fEN4uk6kAWBTFdckzkM89CLk9XfWZrxpCo0nPH17wJc=
 go.uber.org/goleak v1.1.11 h1:wy28qYRKZgnJTxGxvye5/wgWr1EKjmUDGYox5mGlRlI=
