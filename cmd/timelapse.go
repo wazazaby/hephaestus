@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -215,7 +214,7 @@ func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, regi
 
 	// The most active volcanoes are drawn last, on top of the others.
 	volcanoes := slices.Clone(snap.volcanoes)
-	slices.SortStableFunc(volcanoes, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
+	slices.SortStableFunc(volcanoes, byRank)
 	black, white := color.RGBA{A: 255}, color.RGBA{255, 255, 255, 255}
 	var legend []string
 	for _, v := range volcanoes {

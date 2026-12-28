@@ -8,7 +8,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -108,7 +107,7 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 	}
 
 	if watched := snap.withWebcams(); len(watched) > 0 {
-		top := slices.MaxFunc(watched, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
+		top := slices.MaxFunc(watched, byRank)
 		cam := snap.webcams[top.VNum][0]
 		embed.Image = &discordgo.MessageEmbedImage{URL: cam.NewestImage.URL}
 		embed.Footer = &discordgo.MessageEmbedFooter{Text: "Seen from " + cam.Name}
@@ -120,7 +119,7 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 // each with what its latest notice says and a live view when it has one.
 func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
 	erupting := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return rank(v.ColorCode) < rank("ORANGE") })
-	slices.SortStableFunc(erupting, func(a, b volcano) int { return cmp.Compare(rank(b.ColorCode), rank(a.ColorCode)) })
+	slices.SortStableFunc(erupting, func(a, b volcano) int { return byRank(b, a) })
 
 	var embeds []*discordgo.MessageEmbed
 	for _, v := range erupting[:min(len(erupting), 4)] {
@@ -128,7 +127,7 @@ func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
 		embed := &discordgo.MessageEmbed{
 			Title:       fmt.Sprintf("%s %s, %s / %s", emoji, v.Name, v.AlertLevel, v.ColorCode),
 			URL:         v.NoticeURL,
-			Description: "Since <t:" + strconv.FormatInt(v.SentUnix, 10) + ":R>.",
+			Description: fmt.Sprintf("Since <t:%d:R>.", v.SentUnix),
 			Color:       color,
 		}
 		if idx := slices.IndexFunc(notices, func(n vona) bool { return n.VNum == v.VNum }); idx >= 0 {
@@ -173,7 +172,7 @@ func bulletinsEmbed(bulletins []bulletin, days int64) *discordgo.MessageEmbed {
 func threatEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	levels := []string{"Very High Threat", "High Threat", "Moderate Threat", "Low Threat", "Very Low Threat"}
 	names := make(map[string][]string)
-	for _, info := range snap.infos {
+	for _, info := range slices.SortedFunc(maps.Values(snap.infos), func(a, b volcanoInfo) int { return cmp.Compare(a.Name, b.Name) }) {
 		name := info.Name
 		if idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool { return v.VNum == info.VNum }); idx >= 0 && info.Threat == levels[0] {
 			_, emoji := colorOf(snap.volcanoes[idx].ColorCode)
@@ -182,9 +181,6 @@ func threatEmbed(snap *snapshot) *discordgo.MessageEmbed {
 		names[info.Threat] = append(names[info.Threat], name)
 	}
 
-	slices.SortFunc(names[levels[0]], func(a, b string) int {
-		return cmp.Compare(strings.TrimLeft(a, "🟢🟡🟠🔴⚪ "), strings.TrimLeft(b, "🟢🟡🟠🔴⚪ "))
-	})
 	lines := []string{"**" + levels[0] + "**, with where they stand today", strings.Join(names[levels[0]], "\n"), ""}
 	for _, level := range levels[1:] {
 		lines = append(lines, fmt.Sprintf("**%s**: %d volcanoes", level, len(names[level])))

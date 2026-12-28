@@ -86,6 +86,9 @@ type bulletin struct {
 	SentUnix    int64  `json:"sent_unixtime"`
 }
 
+// byRank orders the volcanoes from the quietest to the most active.
+func byRank(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) }
+
 // rank orders the color codes, the higher the more active.
 func rank(colorCode string) int {
 	return slices.Index([]string{"GREEN", "YELLOW", "ORANGE", "RED"}, colorCode)

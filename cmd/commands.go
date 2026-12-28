@@ -190,9 +190,10 @@ type bot struct {
 }
 
 type daylit struct {
-	newest int
-	image  ashcam.Image
-	found  bool
+	newest  int
+	image   ashcam.Image
+	detail  float64
+	scanned time.Time
 }
 
 // score is how a member does at the quiz.
@@ -241,7 +242,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	if i.Type == discordgo.InteractionMessageComponent {
 		clicked := i.MessageComponentData()
 		b.logger.Info("component clicked", append(who, zap.String("component", clicked.CustomID), zap.Strings("values", clicked.Values))...)
-		b.click(s, i, snap)
+		b.click(s, i, snap, user, clicked)
 		return
 	}
 	data := i.ApplicationCommandData()
@@ -357,7 +358,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		if o, ok := option(data, "region"); ok {
 			region = o.StringValue()
 		} else {
-			top := slices.MaxFunc(snap.volcanoes, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
+			top := slices.MaxFunc(snap.volcanoes, byRank)
 			at := snap.infos[top.VNum]
 			for name, r := range regions {
 				if at.Longitude >= r[0] && at.Latitude >= r[1] && at.Longitude <= r[2] && at.Latitude <= r[3] {
@@ -534,7 +535,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 	known, ok := b.daylit[w.Code]
 	b.mu.Unlock()
 	if ok && known.newest == w.NewestImage.ID {
-		return known.image, known.found
+		return known.image, known.detail > 0
 	}
 
 	// detail is how much a pixel differs from its neighbors, 0 for a black
@@ -550,12 +551,13 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 		}
 		const step = 8
 		gray := func(x, y int) int {
-			r, g, b, _ := picture.At(x, y).RGBA()
-			return int((299*r + 587*g + 114*b) / 1000 >> 8)
+			red, green, blue, _ := picture.At(x, y).RGBA()
+			return int((299*red + 587*green + 114*blue) / 1000 >> 8)
 		}
 		var brightness, differences, pixels int
-		for y := picture.Bounds().Min.Y; y < picture.Bounds().Max.Y-step; y += step {
-			for x := picture.Bounds().Min.X; x < picture.Bounds().Max.X-step; x += step {
+		bounds := picture.Bounds()
+		for y := bounds.Min.Y; y < bounds.Max.Y-step; y += step {
+			for x := bounds.Min.X; x < bounds.Max.X-step; x += step {
 				here, right, below := gray(x, y), gray(x+step, y), gray(x, y+step)
 				brightness += here
 				differences += max(here-right, right-here) + max(here-below, below-here)
@@ -569,13 +571,20 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 		return float64(differences)/float64(pixels) + 1
 	}
 	const clear = 12
-	best := detail(w.NewestImage)
-	found := daylit{newest: w.NewestImage.ID, image: w.NewestImage, found: best > 0}
-	if best < clear {
+	best, image, scanned := detail(w.NewestImage), w.NewestImage, known.scanned
+	switch {
+	case best >= clear:
+	// The images in between were looked at already.
+	case time.Since(scanned) < 2*time.Hour:
+		if known.detail > best {
+			best, image = known.detail, known.image
+		}
+	default:
+		scanned = time.Now()
 		images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 		if err != nil {
 			b.logger.Warn("unable to look for a daylight image", zap.String("webcam", w.Code), zap.Error(err))
-			return w.NewestImage, false
+			return w.NewestImage, best > 0
 		}
 		// One image every two hours is enough to land in the day.
 		last := w.NewestImage.Time
@@ -585,7 +594,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 			}
 			last = img.Time
 			if d := detail(img); d > best {
-				best, found.image, found.found = d, img, true
+				best, image = d, img
 			}
 			if best >= clear {
 				break
@@ -594,9 +603,9 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 	}
 
 	b.mu.Lock()
-	b.daylit[w.Code] = found
+	b.daylit[w.Code] = daylit{newest: w.NewestImage.ID, image: image, detail: best, scanned: scanned}
 	b.mu.Unlock()
-	return found.image, found.found
+	return image, best > 0
 }
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
@@ -613,7 +622,7 @@ func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.
 			continue
 		}
 		wg.Go(func() {
-			if img, ok := b.daylight(ctx, snap.catalog[idx]); ok {
+			if img, ok := b.daylight(ctx, snap.catalog[idx]); ok && img.URL != embed.Image.URL {
 				embed.Image.URL = img.URL
 				embed.Timestamp = img.Time.Format(time.RFC3339)
 			}
@@ -623,8 +632,7 @@ func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.
 }
 
 // click answers a quiz button or the webcam menu of /webcams.
-func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot) {
-	data := i.MessageComponentData()
+func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot, user *discordgo.User, data discordgo.MessageComponentInteractionData) {
 	update := &discordgo.InteractionResponseData{Components: []discordgo.MessageComponent{}}
 
 	if kind, ids, _ := strings.Cut(data.CustomID, ":"); kind == "webcam" {
@@ -633,17 +641,21 @@ func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *
 			return
 		}
 		w := snap.catalog[idx]
-		update.Embeds = webcamEmbeds([]ashcam.Webcam{w}, 0x3498db)
-		b.brighten(context.Background(), snap, update.Embeds)
-		update.Components = webcamMenu(snap.webcams[w.VNum], w.Code)
+		// Looking for a clear image can take longer than Discord waits for an answer.
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}); err != nil {
+			b.logger.Error("unable to acknowledge click", zap.String("component", data.CustomID), zap.Error(err))
+			return
+		}
+		embeds, menu := webcamEmbeds([]ashcam.Webcam{w}, 0x3498db), webcamMenu(snap.webcams[w.VNum], w.Code)
+		b.brighten(context.Background(), snap, embeds)
+		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}); err != nil {
+			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
+		}
+		return
 	} else {
 		// A quiz is settled on its first click: its buttons carry the answer
 		// and the volcano they stand for.
 		answer, picked, _ := strings.Cut(ids, ":")
-		user := i.User
-		if i.Member != nil {
-			user = i.Member.User
-		}
 		embed := &discordgo.MessageEmbed{
 			Title:       "It was " + snap.infos[answer].Name,
 			URL:         snap.infos[answer].URL,
@@ -759,7 +771,7 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 	for now := range time.Tick(time.Minute) {
 		today := now.UTC().Format(time.DateOnly)
 		b.mu.Lock()
-		due := maps.Collect(maps.All(b.digests))
+		due := maps.Clone(b.digests)
 		b.mu.Unlock()
 		maps.DeleteFunc(due, func(_ string, d digest) bool { return d.Hour != now.UTC().Hour() || d.Day == today })
 		if len(due) == 0 {

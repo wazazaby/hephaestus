@@ -321,13 +321,18 @@ func TestCommands(t *testing.T) {
 	}
 	// What was found is kept until the webcam has a new image.
 	c2 := snap.webcams["3"][2]
-	b.daylit["c2"] = daylit{image: ashcam.Image{URL: "kept"}, found: true}
+	b.daylit["c2"] = daylit{image: ashcam.Image{URL: "kept"}, detail: 1}
 	if img, _ := b.daylight(ctx, c2); img.URL != "kept" {
 		t.Errorf("got %s, want the image found before", img.URL)
 	}
-	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "stale"}, found: true}
+	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "stale"}, detail: 1}
 	if img, ok := b.daylight(ctx, c2); img.URL != "http://ashcam/clear.jpg" || !ok {
 		t.Errorf("got %s, want a new look for a new image", img.URL)
+	}
+	// A new image within two hours of the last look only competes with what that look found.
+	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "found"}, detail: 5, scanned: time.Now().Add(-time.Hour)}
+	if img, ok := b.daylight(ctx, c2); img.URL != "found" || !ok {
+		t.Errorf("got %s %t, want the image of the last look", img.URL, ok)
 	}
 	if img, ok := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || ok {
 		t.Errorf("got %s %t for a webcam without a bright image", img.URL, ok)
