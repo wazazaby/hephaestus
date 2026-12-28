@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/wazazaby/ashcam-go"
@@ -66,6 +67,25 @@ func vonas(ctx context.Context) ([]vona, error) {
 	return notices, err
 }
 
+// synopsis is what a notice says, without the observatory, volcano and level
+// it starts with.
+func (n vona) synopsis() string {
+	_, text, _ := strings.Cut(n.Synopsis, " - ")
+	if runes := []rune(text); len(runes) > 200 {
+		text = string(runes[:200]) + "…"
+	}
+	return text
+}
+
+// bulletin is any notice an observatory sent, about one volcano or several.
+type bulletin struct {
+	Volcanoes   string `json:"volcanoes"`
+	Type        string `json:"notice_type_title"`
+	Observatory string `json:"obs_fullname"`
+	URL         string `json:"notice_url"`
+	SentUnix    int64  `json:"sent_unixtime"`
+}
+
 // rank orders the color codes, the higher the more active.
 func rank(colorCode string) int {
 	return slices.Index([]string{"GREEN", "YELLOW", "ORANGE", "RED"}, colorCode)
@@ -86,7 +106,7 @@ type snapshot struct {
 // usable reports whether a command has something to show for a volcano.
 func (s *snapshot) usable(command string, v volcano) bool {
 	switch command {
-	case "webcam", "timelapse", "follow", "month":
+	case "webcam", "webcams", "timelapse", "follow", "month":
 		return len(s.webcams[v.VNum]) > 0
 	case "compare":
 		return slices.ContainsFunc(s.webcams[v.VNum], hasClearImage)

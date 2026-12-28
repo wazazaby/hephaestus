@@ -38,6 +38,7 @@ func main() {
 		client:        ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: usgsTransport})),
 		alertChannels: map[string]string{},
 		digests:       map[string]digest{},
+		scores:        map[string]map[string]score{},
 		follows:       map[string]follow{},
 		stops:         map[string]context.CancelFunc{},
 	}
@@ -55,7 +56,7 @@ func main() {
 	b.current.Store(snap)
 	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
 
-	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests} {
+	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests, scoresFile: &b.scores} {
 		if saved, err := os.ReadFile(file); err == nil {
 			if err := json.Unmarshal(saved, into); err != nil {
 				logger.Fatal("unable to parse saved file", zap.String("file", file), zap.Error(err))
@@ -82,11 +83,11 @@ func main() {
 
 	go b.watch(ctx, session)
 	go b.postDigests(ctx, session)
-	b.followsMu.Lock()
+	b.mu.Lock()
 	for channel, f := range b.follows {
 		b.startFollow(ctx, session, channel, f)
 	}
-	b.followsMu.Unlock()
+	b.mu.Unlock()
 
 	<-ctx.Done()
 	logger.Info("received close signal, stopping")

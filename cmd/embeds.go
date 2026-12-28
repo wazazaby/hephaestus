@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,6 +116,104 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 	return embed
 }
 
+// eruptionEmbeds shows the volcanoes at ORANGE or RED, the most active first,
+// each with what its latest notice says and a live view when it has one.
+func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
+	erupting := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return rank(v.ColorCode) < rank("ORANGE") })
+	slices.SortStableFunc(erupting, func(a, b volcano) int { return cmp.Compare(rank(b.ColorCode), rank(a.ColorCode)) })
+
+	var embeds []*discordgo.MessageEmbed
+	for _, v := range erupting[:min(len(erupting), 4)] {
+		color, emoji := colorOf(v.ColorCode)
+		embed := &discordgo.MessageEmbed{
+			Title:       fmt.Sprintf("%s %s, %s / %s", emoji, v.Name, v.AlertLevel, v.ColorCode),
+			URL:         v.NoticeURL,
+			Description: "Since <t:" + strconv.FormatInt(v.SentUnix, 10) + ":R>.",
+			Color:       color,
+		}
+		if idx := slices.IndexFunc(notices, func(n vona) bool { return n.VNum == v.VNum }); idx >= 0 {
+			embed.Description = notices[idx].synopsis()
+			embed.Timestamp = time.Unix(notices[idx].SentUnix, 0).Format(time.RFC3339)
+		}
+		if cams := snap.webcams[v.VNum]; len(cams) > 0 {
+			embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
+			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + cams[0].Name}
+		}
+		embeds = append(embeds, embed)
+	}
+	return embeds
+}
+
+// bulletinsEmbed lists what the observatories sent in the last days, newest first.
+func bulletinsEmbed(bulletins []bulletin, days int64) *discordgo.MessageEmbed {
+	embed := &discordgo.MessageEmbed{
+		Title: fmt.Sprintf("Observatory bulletins, last %d days", days),
+		URL:   "https://volcanoes.usgs.gov/hans-public/",
+		Color: 0x3498db,
+	}
+
+	bulletins = slices.DeleteFunc(slices.Clone(bulletins), func(b bulletin) bool {
+		return time.Since(time.Unix(b.SentUnix, 0)) > time.Duration(days)*24*time.Hour
+	})
+	slices.SortFunc(bulletins, func(a, b bulletin) int { return cmp.Compare(b.SentUnix, a.SentUnix) })
+	const maxLines = 15
+	var lines []string
+	for _, b := range bulletins[:min(len(bulletins), maxLines)] {
+		lines = append(lines, fmt.Sprintf("<t:%d:f> **[%s](%s)**, %s\n%s", b.SentUnix, b.Type, b.URL, b.Observatory, b.Volcanoes))
+	}
+	if more := len(bulletins) - maxLines; more > 0 {
+		lines = append(lines, fmt.Sprintf("and %d more.", more))
+	}
+	embed.Description = cmp.Or(strings.Join(lines, "\n\n"), "No observatory sent anything.")
+	return embed
+}
+
+// threatEmbed ranks the US volcanoes by the threat USGS assessed for them,
+// which is about what they could do, not what they do today.
+func threatEmbed(snap *snapshot) *discordgo.MessageEmbed {
+	levels := []string{"Very High Threat", "High Threat", "Moderate Threat", "Low Threat", "Very Low Threat"}
+	names := make(map[string][]string)
+	for _, info := range snap.infos {
+		name := info.Name
+		if idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool { return v.VNum == info.VNum }); idx >= 0 && info.Threat == levels[0] {
+			_, emoji := colorOf(snap.volcanoes[idx].ColorCode)
+			name = emoji + " " + name
+		}
+		names[info.Threat] = append(names[info.Threat], name)
+	}
+
+	slices.SortFunc(names[levels[0]], func(a, b string) int {
+		return cmp.Compare(strings.TrimLeft(a, "🟢🟡🟠🔴⚪ "), strings.TrimLeft(b, "🟢🟡🟠🔴⚪ "))
+	})
+	lines := []string{"**" + levels[0] + "**, with where they stand today", strings.Join(names[levels[0]], "\n"), ""}
+	for _, level := range levels[1:] {
+		lines = append(lines, fmt.Sprintf("**%s**: %d volcanoes", level, len(names[level])))
+	}
+	return &discordgo.MessageEmbed{
+		Title:       "US volcanoes by threat",
+		URL:         "https://www.usgs.gov/programs/VHP/national-volcanic-threat-assessment",
+		Description: strings.Join(lines, "\n"),
+		Color:       0xe74c3c,
+		Footer:      &discordgo.MessageEmbedFooter{Text: "USGS national volcanic threat assessment"},
+	}
+}
+
+func tallestEmbed(snap *snapshot) *discordgo.MessageEmbed {
+	infos := slices.SortedFunc(maps.Values(snap.infos), func(a, b volcanoInfo) int {
+		return cmp.Or(cmp.Compare(b.Elevation, a.Elevation), cmp.Compare(a.Name, b.Name))
+	})
+	var lines []string
+	for i, info := range infos[:min(len(infos), 10)] {
+		// Some of the URLs HANS gives have a space, which ends a link.
+		lines = append(lines, fmt.Sprintf("**%d. [%s](%s)**, %.0f m, %s", i+1, info.Name, strings.ReplaceAll(info.URL, " ", "%20"), info.Elevation, info.Region))
+	}
+	return &discordgo.MessageEmbed{
+		Title:       "The tallest US volcanoes",
+		Description: strings.Join(lines, "\n"),
+		Color:       0x3498db,
+	}
+}
+
 // historyEmbed lists the notices for aviation about a volcano, newest first.
 func historyEmbed(v volcano, info volcanoInfo, notices []vona) *discordgo.MessageEmbed {
 	color, _ := colorOf(v.ColorCode)
@@ -131,13 +231,8 @@ func historyEmbed(v volcano, info volcanoInfo, notices []vona) *discordgo.Messag
 	const maxLines = 10
 	var lines []string
 	for _, n := range notices[:min(len(notices), maxLines)] {
-		// The synopsis starts with the observatory, the volcano and its level.
-		_, text, _ := strings.Cut(n.Synopsis, " - ")
-		if runes := []rune(text); len(runes) > 200 {
-			text = string(runes[:200]) + "…"
-		}
 		_, emoji := colorOf(n.ColorCode)
-		lines = append(lines, fmt.Sprintf("%s <t:%d:D> **[%s / %s](%s)**\n%s", emoji, n.SentUnix, n.AlertLevel, n.ColorCode, n.URL, text))
+		lines = append(lines, fmt.Sprintf("%s <t:%d:D> **[%s / %s](%s)**\n%s", emoji, n.SentUnix, n.AlertLevel, n.ColorCode, n.URL, n.synopsis()))
 	}
 	embed.Description = strings.Join(lines, "\n\n")
 	embed.Footer = &discordgo.MessageEmbedFooter{Text: fmt.Sprintf("%d notices for aviation in the last year, the %d newest shown", len(notices), len(lines))}

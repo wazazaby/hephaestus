@@ -41,6 +41,22 @@ var commands = []*discordgo.ApplicationCommand{
 	{Name: "history", Description: "What a volcano did over the last year, from its notices for aviation", Options: nameOption},
 	{Name: "month", Description: "The last 30 days of a volcano as a GIF, one image a day", Options: nameOption},
 	{Name: "quiz", Description: "Guess the volcano from a webcam image"},
+	{Name: "leaderboard", Description: "Who is best at the quiz in this server"},
+	{Name: "eruptions", Description: "The volcanoes at ORANGE or RED right now, with a live view"},
+	{Name: "webcams", Description: "Pick one webcam of a volcano from a menu", Options: nameOption},
+	{Name: "threat", Description: "US volcanoes ranked by the threat USGS assessed for them"},
+	{Name: "tallest", Description: "The tallest US volcanoes"},
+	{
+		Name:        "bulletins",
+		Description: "What the observatories sent recently",
+		Options: []*discordgo.ApplicationCommandOption{{
+			Type:        discordgo.ApplicationCommandOptionInteger,
+			Name:        "days",
+			Description: "How many days back (7 by default)",
+			MinValue:    new(1.0),
+			MaxValue:    30,
+		}},
+	},
 	{
 		Name:        "map",
 		Description: "The monitored volcanoes of a region on a map, colored by alert level",
@@ -124,11 +140,13 @@ var commands = []*discordgo.ApplicationCommand{
 	},
 }
 
-// These files keep what /alerts, /follow and /digest set up across restarts.
+// These files keep what /alerts, /follow and /digest set up, and the quiz
+// scores, across restarts.
 const (
 	alertsFile  = "alerts.json"
 	followsFile = "follows.json"
 	digestsFile = "digests.json"
+	scoresFile  = "scores.json"
 )
 
 // digest is the daily summary of a server.
@@ -152,16 +170,23 @@ type bot struct {
 	client  *ashcam.Client
 	current atomic.Pointer[snapshot]
 
-	alertsMu sync.Mutex
+	// mu guards everything below, which the commands set up and the files keep.
+	mu sync.Mutex
 	// alertChannels maps a server to the channel its alerts are posted in,
 	// digests to its daily summary.
 	alertChannels map[string]string
 	digests       map[string]digest
-
-	followsMu sync.Mutex
 	// follows maps a channel to the webcam followed in it, stops to what ends it.
 	follows map[string]follow
 	stops   map[string]context.CancelFunc
+	// scores maps a server to the quiz score of its members.
+	scores map[string]map[string]score
+}
+
+// score is how a member does at the quiz.
+type score struct {
+	Right int `json:"right"`
+	Total int `json:"total"`
 }
 
 func option(data discordgo.ApplicationCommandInteractionData, name string) (*discordgo.ApplicationCommandInteractionDataOption, bool) {
@@ -189,11 +214,11 @@ func (b *bot) save(file string, v any) {
 }
 
 // handle answers a slash command, the autocomplete of its volcano name, or a
-// click on a quiz button.
+// click on a button or a menu.
 func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
 	snap := b.current.Load()
 	if i.Type == discordgo.InteractionMessageComponent {
-		b.guess(s, i, snap)
+		b.click(s, i, snap)
 		return
 	}
 	data := i.ApplicationCommandData()
@@ -269,6 +294,32 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		return reply{content: b.setup(i.GuildID)}, nil
 	case data.Name == "quiz":
 		return b.quiz(ctx, snap)
+	case data.Name == "leaderboard":
+		return reply{content: b.leaderboard(i.GuildID)}, nil
+	case data.Name == "threat":
+		return reply{embeds: []*discordgo.MessageEmbed{threatEmbed(snap)}}, nil
+	case data.Name == "tallest":
+		return reply{embeds: []*discordgo.MessageEmbed{tallestEmbed(snap)}}, nil
+	case data.Name == "eruptions":
+		notices, err := vonas(ctx)
+		if err != nil {
+			return reply{}, err
+		}
+		embeds := eruptionEmbeds(snap, notices)
+		if len(embeds) == 0 {
+			return reply{content: "No volcano is at ORANGE or RED right now, `/status` lists the ones above normal."}, nil
+		}
+		return reply{embeds: embeds}, nil
+	case data.Name == "bulletins":
+		days := int64(7)
+		if o, ok := option(data, "days"); ok {
+			days = o.IntValue()
+		}
+		bulletins, err := getJSON[[]bulletin](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getRecentNotices")
+		if err != nil {
+			return reply{}, err
+		}
+		return reply{embeds: []*discordgo.MessageEmbed{bulletinsEmbed(bulletins, days)}}, nil
 	case data.Name == "map":
 		region := "Alaska"
 		if o, ok := option(data, "region"); ok {
@@ -325,6 +376,8 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	switch data.Name {
 	case "webcam":
 		return reply{embeds: webcamEmbeds(cams, color)}, nil
+	case "webcams":
+		return reply{embeds: webcamEmbeds(cams[:1], color), components: webcamMenu(cams, cams[0].Code)}, nil
 	case "compare":
 		return reply{embeds: compareEmbeds(cams[slices.IndexFunc(cams, hasClearImage)], color)}, nil
 	case "timelapse":
@@ -440,37 +493,96 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
-// guess settles a quiz on its first click: the buttons carry the answer and
-// the volcano they stand for.
-func (b *bot) guess(s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot) {
-	_, ids, _ := strings.Cut(i.MessageComponentData().CustomID, ":")
-	answer, picked, _ := strings.Cut(ids, ":")
-	name := func(vnum string) string { return snap.infos[vnum].Name }
-	user := i.User
-	if i.Member != nil {
-		user = i.Member.User
+// click answers a quiz button or the webcam menu of /webcams.
+func (b *bot) click(s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot) {
+	data := i.MessageComponentData()
+	update := &discordgo.InteractionResponseData{Components: []discordgo.MessageComponent{}}
+
+	if kind, ids, _ := strings.Cut(data.CustomID, ":"); kind == "webcam" {
+		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == data.Values[0] })
+		if idx < 0 {
+			return
+		}
+		w := snap.catalog[idx]
+		update.Embeds = webcamEmbeds([]ashcam.Webcam{w}, 0x3498db)
+		update.Components = webcamMenu(snap.webcams[w.VNum], w.Code)
+	} else {
+		// A quiz is settled on its first click: its buttons carry the answer
+		// and the volcano they stand for.
+		answer, picked, _ := strings.Cut(ids, ":")
+		user := i.User
+		if i.Member != nil {
+			user = i.Member.User
+		}
+		embed := &discordgo.MessageEmbed{
+			Title:       "It was " + snap.infos[answer].Name,
+			URL:         snap.infos[answer].URL,
+			Description: fmt.Sprintf("❌ <@%s> said %s.", user.ID, snap.infos[picked].Name),
+			Color:       0xe74c3c,
+			Image:       &discordgo.MessageEmbedImage{URL: "attachment://quiz.jpg"},
+		}
+		if picked == answer {
+			embed.Description = fmt.Sprintf("✅ <@%s> got it right.", user.ID)
+			embed.Color = 0x2ecc71
+		}
+		update.Embeds = []*discordgo.MessageEmbed{embed}
+
+		if i.GuildID != "" {
+			b.mu.Lock()
+			if b.scores[i.GuildID] == nil {
+				b.scores[i.GuildID] = map[string]score{}
+			}
+			sc := b.scores[i.GuildID][user.ID]
+			sc.Total++
+			if picked == answer {
+				sc.Right++
+			}
+			b.scores[i.GuildID][user.ID] = sc
+			b.save(scoresFile, b.scores)
+			b.mu.Unlock()
+		}
 	}
 
-	embed := &discordgo.MessageEmbed{
-		Title:       "It was " + name(answer),
-		URL:         snap.infos[answer].URL,
-		Description: fmt.Sprintf("❌ <@%s> said %s.", user.ID, name(picked)),
-		Color:       0xe74c3c,
-		Image:       &discordgo.MessageEmbedImage{URL: "attachment://quiz.jpg"},
-	}
-	if picked == answer {
-		embed.Description = fmt.Sprintf("✅ <@%s> got it right.", user.ID)
-		embed.Color = 0x2ecc71
-	}
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseUpdateMessage,
-		Data: &discordgo.InteractionResponseData{
-			Embeds:     []*discordgo.MessageEmbed{embed},
-			Components: []discordgo.MessageComponent{},
-		},
+		Data: update,
 	}); err != nil {
-		b.logger.Error("unable to settle quiz", zap.Error(err))
+		b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 	}
+}
+
+// webcamMenu lists the webcams of a volcano to pick one from.
+func webcamMenu(cams []ashcam.Webcam, selected string) []discordgo.MessageComponent {
+	var options []discordgo.SelectMenuOption
+	for _, w := range cams[:min(len(cams), 25)] {
+		options = append(options, discordgo.SelectMenuOption{Label: w.Name, Value: w.Code, Default: w.Code == selected})
+	}
+	return []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+		discordgo.SelectMenu{CustomID: "webcam", Placeholder: "Pick a webcam", Options: options},
+	}}}
+}
+
+// leaderboard ranks the members of a server by their quiz score.
+func (b *bot) leaderboard(guild string) string {
+	b.mu.Lock()
+	scores := maps.Clone(b.scores[guild])
+	b.mu.Unlock()
+	if len(scores) == 0 {
+		return "Nobody played the quiz in this server yet, `/quiz` starts one."
+	}
+
+	users := slices.SortedFunc(maps.Keys(scores), func(x, y string) int {
+		return cmp.Or(cmp.Compare(scores[y].Right, scores[x].Right), cmp.Compare(scores[x].Total, scores[y].Total), cmp.Compare(x, y))
+	})
+	lines := []string{"**Quiz leaderboard**"}
+	for i, user := range users[:min(len(users), 10)] {
+		medal := fmt.Sprintf("%d.", i+1)
+		if i < 3 {
+			medal = []string{"🥇", "🥈", "🥉"}[i]
+		}
+		lines = append(lines, fmt.Sprintf("%s <@%s>: %d right out of %d", medal, user, scores[user].Right, scores[user].Total))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // setDigest points the daily summary of a server at a channel, or stops it
@@ -499,8 +611,8 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 		content = fmt.Sprintf("The digest will be posted in <#%s> every day at %02d:00 UTC.", d.Channel, d.Hour)
 	}
 
-	b.alertsMu.Lock()
-	defer b.alertsMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if subscribed {
 		b.digests[guild] = d
 	} else {
@@ -514,9 +626,9 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 	for now := range time.Tick(time.Minute) {
 		today := now.UTC().Format(time.DateOnly)
-		b.alertsMu.Lock()
+		b.mu.Lock()
 		due := maps.Collect(maps.All(b.digests))
-		b.alertsMu.Unlock()
+		b.mu.Unlock()
 		maps.DeleteFunc(due, func(_ string, d digest) bool { return d.Hour != now.UTC().Hour() || d.Day == today })
 		if len(due) == 0 {
 			continue
@@ -533,13 +645,13 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 				b.logger.Error("unable to post digest", zap.String("channel", d.Channel), zap.Error(err))
 			}
 			d.Day = today
-			b.alertsMu.Lock()
+			b.mu.Lock()
 			// It may have been moved or stopped while this one was posted.
 			if b.digests[guild].Channel == d.Channel {
 				b.digests[guild] = d
 			}
 			b.save(digestsFile, b.digests)
-			b.alertsMu.Unlock()
+			b.mu.Unlock()
 		}
 	}
 }
@@ -547,22 +659,19 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 // setup tells what /alerts, /digest and /follow have set up in a server.
 func (b *bot) setup(guild string) string {
 	var lines []string
-	b.alertsMu.Lock()
+	b.mu.Lock()
 	if channel, ok := b.alertChannels[guild]; ok {
 		lines = append(lines, "Alert level changes are posted in <#"+channel+">.")
 	}
 	if d, ok := b.digests[guild]; ok {
 		lines = append(lines, fmt.Sprintf("The digest is posted in <#%s> every day at %02d:00 UTC.", d.Channel, d.Hour))
 	}
-	b.alertsMu.Unlock()
-
-	b.followsMu.Lock()
 	for channel, f := range b.follows {
 		if f.Guild == guild {
 			lines = append(lines, fmt.Sprintf("**%s** is followed in <#%s>, %d minutes apart at least.", f.Name, channel, f.Minutes))
 		}
 	}
-	b.followsMu.Unlock()
+	b.mu.Unlock()
 
 	return cmp.Or(strings.Join(lines, "\n"), "Nothing is set up in this server.")
 }
@@ -574,8 +683,8 @@ func (b *bot) subscribe(s *discordgo.Session, guild string, options []*discordgo
 		return "Alerts only work in a server."
 	}
 
-	b.alertsMu.Lock()
-	defer b.alertsMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	content := "Alert level changes are no longer posted in this server."
 	if len(options) == 0 {
 		delete(b.alertChannels, guild)
@@ -601,8 +710,8 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 	}
 	channel := i.ChannelID
 
-	b.followsMu.Lock()
-	defer b.followsMu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if stop, ok := b.stops[channel]; ok {
 		stop()
 		delete(b.stops, channel)
@@ -626,7 +735,7 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 }
 
 // startFollow posts the new images of a webcam in a channel until its entry
-// in b.stops is called. followsMu must be held.
+// in b.stops is called. b.mu must be held.
 func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel string, f follow) {
 	ctx, b.stops[channel] = context.WithCancel(ctx)
 	go func() {
@@ -667,9 +776,9 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 		}
 		embeds := alertEmbeds(b.current.Swap(snap), snap)
 
-		b.alertsMu.Lock()
+		b.mu.Lock()
 		channels := slices.Collect(maps.Values(b.alertChannels))
-		b.alertsMu.Unlock()
+		b.mu.Unlock()
 		for _, embed := range embeds {
 			b.logger.Info("alert level changed", zap.String("alert", embed.Title))
 			for _, channel := range channels {
