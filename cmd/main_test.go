@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,21 +56,34 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		images = append(images, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d,"isNighttimeInd":%q}`, name, unix-int64(35-i)*600, night))
 	}
 
-	gray := func(y uint8) string {
+	// gray is an image of that brightness, with stripes that much brighter.
+	gray := func(y, stripes uint8) string {
 		var encoded bytes.Buffer
-		filled := image.NewRGBA(image.Rect(0, 0, 80, 60))
+		filled := image.NewRGBA(image.Rect(0, 0, 160, 120))
 		draw.Draw(filled, filled.Bounds(), image.NewUniform(color.Gray{y}), image.Point{}, draw.Src)
+		for x := 0; x < 160; x += 16 {
+			draw.Draw(filled, image.Rect(x, 0, x+8, 120), image.NewUniform(color.Gray{y + stripes}), image.Point{}, draw.Src)
+		}
 		jpeg.Encode(&encoded, filled, nil)
 		return encoded.String()
 	}
 
 	bodies := map[string]string{
-		"/c1.jpg":     gray(minBrightness + 3),
-		"/bright.jpg": gray(minBrightness + 3),
-		"/dim.jpg":    gray(minBrightness - 3),
-		// Newest first: too close to the newest image, dim, bright, and too old to be looked at.
-		"/imageApi/webcam/c2/": fmt.Sprintf(`{"images":[{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/dim.jpg","imageTimestamp":%d},
-			{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}]}`, unix-hour, unix-4*hour, unix-8*hour, unix-12*hour),
+		"/c1.jpg":     gray(minBrightness+3, 40),
+		"/clear.jpg":  gray(minBrightness+3, 40),
+		"/foggy.jpg":  gray(minBrightness+3, 6),
+		"/bright.jpg": gray(minBrightness+3, 0),
+		"/dim.jpg":    gray(minBrightness-50, 60),
+		// Newest first: too close to the newest image, dim, bright, foggy, bright, clear, and never looked at.
+		"/imageApi/webcam/c2/": `{"images":[` + strings.Join([]string{
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/dim.jpg","imageTimestamp":%d}`, unix-4*hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}`, unix-7*hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/foggy.jpg","imageTimestamp":%d}`, unix-10*hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}`, unix-13*hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-16*hour),
+			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-19*hour),
+		}, ",") + `]}`,
 		"/day.jpg":          picture.String(),
 		"/MapServer/export": basemap.String(),
 		"/getMonitoredVolcanoes": marshal([]volcano{
@@ -108,6 +122,9 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 			webcam("b1", "2", 2*day, 9*day, "N", fmt.Sprintf(`,"currentImageUrl":"http://ashcam/now.jpg","latitude":19.5,"longitude":-155.3,
 				"suninfo":{"time_in_unixtime":%d,"civil_twilight_sunrise_unixtime":%d,"civil_twilight_sunset_unixtime":%d}`, unix, unix-3*hour, unix+7*hour)),
 		}, ",") + `]}`,
+		// Nothing clear here, fog still shows more than a flat image.
+		"/imageApi/webcam/b1/": fmt.Sprintf(`{"images":[{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/foggy.jpg","imageTimestamp":%d},
+			{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}]}`, unix-2*day-3*hour, unix-2*day-6*hour, unix-2*day-9*hour),
 		"/imageApi/webcam/c3/": `{"images":[` + strings.Join(images, ",") + `]}`,
 		"/imageApi/webcam/c1/": `{"images":[` + images[1] + `]}`,
 		"/imageApi/interesting/30": fmt.Sprintf(`{"images":[{"webcamCode":"c1","imageUrl":"http://ashcam/older.jpg","imageTimestamp":%d},
@@ -291,12 +308,12 @@ func TestCommands(t *testing.T) {
 	check(t, "alerts", reply{embeds: alertEmbeds(old, snap)},
 		"🟠 Charlie is now WATCH / ORANGE\nhttp://n/3\nIt was ADVISORY / YELLOW.\nhttp://ashcam/c3.jpg", "🔴 Delta is now WARNING / RED\nhttp://n/4\nIt was WATCH / RED.", "!Bravo", "!Alpha")
 
-	// The newest image of c1 is bright, c2 was last bright 8 hours ago, and c3
+	// The newest image of c1 is clear, c2 was last clear 16 hours ago, and c3
 	// has nothing better than its newest image.
 	embeds := webcamEmbeds(snap.webcams["3"], 0)
 	b.brighten(ctx, snap, append(embeds, &discordgo.MessageEmbed{}))
 	for _, e := range embeds {
-		want := map[string]string{"Cam [c1]": at("http://ashcam/c1.jpg %d", hour), "Cam [c2]": at("http://ashcam/bright.jpg %d", 8*hour), "Cam [c3]": at("http://ashcam/c3.jpg %d", 1800)}[e.Title]
+		want := map[string]string{"Cam [c1]": at("http://ashcam/c1.jpg %d", hour), "Cam [c2]": at("http://ashcam/clear.jpg %d", 16*hour), "Cam [c3]": at("http://ashcam/c3.jpg %d", 1800)}[e.Title]
 		taken, _ := time.Parse(time.RFC3339, e.Timestamp)
 		if got := fmt.Sprint(e.Image.URL, " ", taken.Unix()); got != want {
 			t.Errorf("%s: got image %s, want %s", e.Title, got, want)
@@ -309,11 +326,16 @@ func TestCommands(t *testing.T) {
 		t.Errorf("got %s, want the image found before", img.URL)
 	}
 	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "stale"}, found: true}
-	if img, ok := b.daylight(ctx, c2); img.URL != "http://ashcam/bright.jpg" || !ok {
+	if img, ok := b.daylight(ctx, c2); img.URL != "http://ashcam/clear.jpg" || !ok {
 		t.Errorf("got %s, want a new look for a new image", img.URL)
 	}
 	if img, ok := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || ok {
 		t.Errorf("got %s %t for a webcam without a bright image", img.URL, ok)
+	}
+
+	b1 := snap.catalog[slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "b1" })]
+	if img, ok := b.daylight(ctx, b1); img.URL != "http://ashcam/foggy.jpg" || !ok {
+		t.Errorf("got %s %t, want the foggy image of a webcam without a clear one", img.URL, ok)
 	}
 
 	// The API flags the afternoon as night, the sun of the webcam knows better.

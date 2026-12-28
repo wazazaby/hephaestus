@@ -184,8 +184,8 @@ type bot struct {
 	stops   map[string]context.CancelFunc
 	// scores maps a server to the quiz score of its members.
 	scores map[string]map[string]score
-	// daylit maps a webcam to its last image that is not black, found when
-	// newest was its newest image.
+	// daylit maps a webcam to its clearest image of the day, found when newest
+	// was its newest image.
 	daylit map[string]daylit
 }
 
@@ -526,9 +526,9 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
-// daylight returns the newest image of a webcam that shows something, and
-// whether it has one in the last 24 hours: night images are black, and USGS
-// can't tell which ones they are for the webcams it has no coordinates of.
+// daylight returns the image of the last 24 hours of a webcam that shows the
+// most, and whether one shows anything: night images are black, which USGS
+// can't tell for the webcams it has no coordinates of, and fog hides the rest.
 func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool) {
 	b.mu.Lock()
 	known, ok := b.daylit[w.Code]
@@ -537,41 +537,58 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 		return known.image, known.found
 	}
 
-	bright := func(img ashcam.Image) bool {
+	// detail is how much a pixel differs from its neighbors, 0 for a black
+	// image: fog is around 5 and a clear view above 12.
+	detail := func(img ashcam.Image) float64 {
 		data, err := b.client.Download(ctx, img.URL)
 		if err != nil {
-			return false
+			return 0
 		}
 		picture, err := jpeg.Decode(bytes.NewReader(data))
 		if err != nil {
-			return false
+			return 0
 		}
-		var sum, pixels uint32
-		for y := picture.Bounds().Min.Y; y < picture.Bounds().Max.Y; y += 8 {
-			for x := picture.Bounds().Min.X; x < picture.Bounds().Max.X; x += 8 {
-				r, g, b, _ := picture.At(x, y).RGBA()
-				sum += (299*r + 587*g + 114*b) / 1000 >> 8
+		const step = 8
+		gray := func(x, y int) int {
+			r, g, b, _ := picture.At(x, y).RGBA()
+			return int((299*r + 587*g + 114*b) / 1000 >> 8)
+		}
+		var brightness, differences, pixels int
+		for y := picture.Bounds().Min.Y; y < picture.Bounds().Max.Y-step; y += step {
+			for x := picture.Bounds().Min.X; x < picture.Bounds().Max.X-step; x += step {
+				here, right, below := gray(x, y), gray(x+step, y), gray(x, y+step)
+				brightness += here
+				differences += max(here-right, right-here) + max(here-below, below-here)
 				pixels++
 			}
 		}
-		return sum/pixels >= minBrightness
+		if brightness/pixels < minBrightness {
+			return 0
+		}
+		// A bright image always beats a black one.
+		return float64(differences)/float64(pixels) + 1
 	}
-	found := daylit{newest: w.NewestImage.ID, image: w.NewestImage, found: bright(w.NewestImage)}
-	if !found.found {
+	const clear = 12
+	best := detail(w.NewestImage)
+	found := daylit{newest: w.NewestImage.ID, image: w.NewestImage, found: best > 0}
+	if best < clear {
 		images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 		if err != nil {
 			b.logger.Warn("unable to look for a daylight image", zap.String("webcam", w.Code), zap.Error(err))
 			return w.NewestImage, false
 		}
-		// One image every three hours is enough to land in the day.
+		// One image every two hours is enough to land in the day.
 		last := w.NewestImage.Time
 		for _, img := range images {
-			if last.Sub(img.Time) >= 3*time.Hour {
-				last = img.Time
-				if bright(img) {
-					found.image, found.found = img, true
-					break
-				}
+			if last.Sub(img.Time) < 2*time.Hour {
+				continue
+			}
+			last = img.Time
+			if d := detail(img); d > best {
+				best, found.image, found.found = d, img, true
+			}
+			if best >= clear {
+				break
 			}
 		}
 	}
@@ -582,7 +599,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 	return found.image, found.found
 }
 
-// brighten swaps the night images of the embeds for the last daylight ones.
+// brighten swaps the black or foggy images of the embeds for clearer ones.
 func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.MessageEmbed) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
