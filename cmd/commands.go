@@ -227,7 +227,7 @@ type reply struct {
 func (b *bot) save(file string, v any) {
 	saved, _ := json.Marshal(v)
 	if err := os.WriteFile(file, saved, 0o600); err != nil {
-		b.logger.Error("unable to save file", "file", file, "error", err)
+		b.logger.Error("unable to save file", slog.String("file", file), slog.Any("error", err))
 	}
 }
 
@@ -240,13 +240,13 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	if i.Member != nil {
 		user = i.Member.User
 	}
-	who := []any{
-		"user_id", user.ID, "user", user.Username,
-		"guild_id", i.GuildID, "channel_id", i.ChannelID,
+	who := []slog.Attr{
+		slog.String("user_id", user.ID), slog.String("user", user.Username),
+		slog.String("guild_id", i.GuildID), slog.String("channel_id", i.ChannelID),
 	}
 	if i.Type == discordgo.InteractionMessageComponent {
 		clicked := i.MessageComponentData()
-		b.logger.Info("component clicked", append(who, "component", clicked.CustomID, "values", clicked.Values)...)
+		b.logger.LogAttrs(ctx, slog.LevelInfo, "component clicked", append(who, slog.String("component", clicked.CustomID), slog.Any("values", clicked.Values))...)
 		b.click(ctx, s, i, snap, user, clicked)
 		return
 	}
@@ -273,7 +273,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
 	}, discordgo.WithContext(ctx)); err != nil {
-		b.logger.Error("unable to acknowledge interaction", "error", err)
+		b.logger.Error("unable to acknowledge interaction", slog.Any("error", err))
 		return
 	}
 
@@ -283,12 +283,12 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	for _, o := range data.Options {
 		options[o.Name] = o.Value
 	}
-	used := append(who, "command", data.Name, "options", options, "took", time.Since(start))
+	used := append(who, slog.String("command", data.Name), slog.Any("options", options), slog.Duration("took", time.Since(start)))
 	if err != nil {
-		b.logger.Error("unable to answer command", append(used, "error", err)...)
+		b.logger.LogAttrs(ctx, slog.LevelError, "unable to answer command", append(used, slog.Any("error", err))...)
 		r = reply{content: "USGS is not answering right now, try again in a bit."}
 	} else {
-		b.logger.Info("command answered", used...)
+		b.logger.LogAttrs(ctx, slog.LevelInfo, "command answered", used...)
 	}
 	// The images of /activity are the ones USGS flagged, they stay as they are.
 	if data.Name != "activity" {
@@ -304,7 +304,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		edit.Components = &r.components
 	}
 	if _, err := s.InteractionResponseEdit(i.Interaction, &edit, discordgo.WithContext(ctx)); err != nil {
-		b.logger.Error("unable to respond to interaction", "command", data.Name, "error", err)
+		b.logger.Error("unable to respond to interaction", slog.String("command", data.Name), slog.Any("error", err))
 	}
 }
 
@@ -569,7 +569,7 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, floa
 		scanned = time.Now()
 		images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 		if err != nil {
-			b.logger.Warn("unable to look for a daylight image", "webcam", w.Code, "error", err)
+			b.logger.Warn("unable to look for a daylight image", slog.String("webcam", w.Code), slog.Any("error", err))
 			return w.NewestImage, best
 		}
 		// One image every two hours is enough to land in the day.
@@ -652,13 +652,13 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 		w := snap.catalog[idx]
 		// Looking for a clear image can take longer than Discord waits for an answer.
 		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}, discordgo.WithContext(ctx)); err != nil {
-			b.logger.Error("unable to acknowledge click", "component", data.CustomID, "error", err)
+			b.logger.Error("unable to acknowledge click", slog.String("component", data.CustomID), slog.Any("error", err))
 			return
 		}
 		embeds, menu := webcamEmbeds([]ashcam.Webcam{w}, 0x3498db), webcamMenu(snap.webcams[w.VNum], w.Code)
 		b.brighten(ctx, snap, embeds)
 		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}, discordgo.WithContext(ctx)); err != nil {
-			b.logger.Error("unable to answer click", "component", data.CustomID, "error", err)
+			b.logger.Error("unable to answer click", slog.String("component", data.CustomID), slog.Any("error", err))
 		}
 		return
 	} else {
@@ -698,7 +698,7 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 		Type: discordgo.InteractionResponseUpdateMessage,
 		Data: update,
 	}, discordgo.WithContext(ctx)); err != nil {
-		b.logger.Error("unable to answer click", "component", data.CustomID, "error", err)
+		b.logger.Error("unable to answer click", slog.String("component", data.CustomID), slog.Any("error", err))
 	}
 }
 
@@ -795,7 +795,7 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
 		for guild, d := range due {
 			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
-				b.logger.Error("unable to post digest", "channel", d.Channel, "error", err)
+				b.logger.Error("unable to post digest", slog.String("channel", d.Channel), slog.Any("error", err))
 			}
 			d.Day = today
 			b.mu.Lock()
@@ -905,7 +905,7 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 		for {
 			select {
 			case <-ctx.Done():
-				b.logger.Info("stopped following", "channel", channel, "webcam", f.Webcam, "cause", context.Cause(ctx))
+				b.logger.Info("stopped following", slog.String("channel", channel), slog.String("webcam", f.Webcam), slog.Any("cause", context.Cause(ctx)))
 				return
 			case <-time.After(time.Minute):
 			}
@@ -922,7 +922,7 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 				continue
 			}
 			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img), discordgo.WithContext(ctx)); err != nil {
-				b.logger.Error("unable to post followed image", "channel", channel, "error", err)
+				b.logger.Error("unable to post followed image", slog.String("channel", channel), slog.Any("error", err))
 				continue
 			}
 			posted = time.Now()
@@ -941,7 +941,7 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 		}
 		snap, err := load(ctx, b.client, b.current.Load())
 		if err != nil {
-			b.logger.Error("unable to refresh volcanoes", "error", err)
+			b.logger.Error("unable to refresh volcanoes", slog.Any("error", err))
 			continue
 		}
 		embeds := alertEmbeds(b.current.Swap(snap), snap)
@@ -951,10 +951,10 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 		channels := slices.Collect(maps.Values(b.alertChannels))
 		b.mu.Unlock()
 		for _, embed := range embeds {
-			b.logger.Info("alert level changed", "alert", embed.Title)
+			b.logger.Info("alert level changed", slog.String("alert", embed.Title))
 			for _, channel := range channels {
 				if _, err := session.ChannelMessageSendEmbed(channel, embed, discordgo.WithContext(ctx)); err != nil {
-					b.logger.Error("unable to post alert", "channel", channel, "error", err)
+					b.logger.Error("unable to post alert", slog.String("channel", channel), slog.Any("error", err))
 				}
 			}
 		}
