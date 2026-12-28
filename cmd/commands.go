@@ -225,9 +225,18 @@ type reply struct {
 	components []discordgo.MessageComponent
 }
 
+// sorry is what the user gets when Discord refuses an answer, which would
+// otherwise look like the bot never answered.
+const sorry = "Something went wrong on my side, try again or with another volcano."
+
 func (b *bot) save(file string, v any) {
 	saved, _ := json.Marshal(v)
-	if err := os.WriteFile(file, saved, 0o600); err != nil {
+	// Written aside then renamed: a crash halfway would leave a file the bot can't start from.
+	err := os.WriteFile(file+".tmp", saved, 0o600)
+	if err == nil {
+		err = os.Rename(file+".tmp", file)
+	}
+	if err != nil {
 		b.logger.Error("unable to save file", zap.String("file", file), zap.Error(err))
 	}
 }
@@ -306,6 +315,8 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	if _, err := s.InteractionResponseEdit(i.Interaction, &edit, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to respond to interaction", zap.String("command", data.Name), zap.Error(err))
+		content := sorry
+		s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &content}, discordgo.WithContext(ctx))
 	}
 }
 
@@ -689,6 +700,7 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 		b.brighten(ctx, snap, embeds)
 		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
+			s.FollowupMessageCreate(i.Interaction, false, &discordgo.WebhookParams{Content: sorry, Flags: discordgo.MessageFlagsEphemeral}, discordgo.WithContext(ctx))
 		}
 		return
 	} else {
@@ -729,6 +741,10 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 		Data: update,
 	}, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
+		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseChannelMessageWithSource,
+			Data: &discordgo.InteractionResponseData{Content: sorry, Flags: discordgo.MessageFlagsEphemeral},
+		}, discordgo.WithContext(ctx))
 	}
 }
 

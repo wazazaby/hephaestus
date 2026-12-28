@@ -5,3 +5,4 @@ follows.json
 digests.json
 scores.json
 daylit.json
+*.json.tmp

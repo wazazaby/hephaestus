@@ -16,6 +16,8 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -426,6 +428,87 @@ func TestCommands(t *testing.T) {
 		}
 	}
 
+	// What Discord sends goes through handle: a command is acknowledged, then answered.
+	d := &discord{}
+	s := d.session()
+	b.current.Store(snap)
+	typed := func(kind discordgo.InteractionType, command, name string) *discordgo.InteractionCreate {
+		return &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+			Type: kind, ID: "id", AppID: "app", GuildID: "server", ChannelID: "here", Member: &discordgo.Member{User: &discordgo.User{ID: "ann"}},
+			Data: discordgo.ApplicationCommandInteractionData{Name: command, Options: []*discordgo.ApplicationCommandInteractionDataOption{
+				{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: name},
+			}},
+		}}
+	}
+	clicked := func(component string, values ...string) *discordgo.InteractionCreate {
+		i := typed(discordgo.InteractionMessageComponent, "", "")
+		i.Data = discordgo.MessageComponentInteractionData{CustomID: component, Values: values}
+		return i
+	}
+	// Discord sends the type of an answer as a number: 4 is a message, 5 an
+	// acknowledged command, 6 an acknowledged click, 7 an updated message, 8 suggestions.
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommandAutocomplete, "volcano", "L"))
+	d.wants(t, "suggestions", `id: |"type":8|"name":"Zulu","value":"1"|"name":"Charlie","value":"3"|"name":"Delta"|"name":"Alpha"|!Bravo`)
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommandAutocomplete, "webcam", "L"))
+	d.wants(t, "suggestions of what a command can show", `id: |"name":"Charlie","value":"3"|!Zulu|!Delta`)
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommand, "volcano", "3"))
+	d.wants(t, "a command", `app: |"title":"Charlie"|http://ashcam/c1.jpg`, `id: {"type":5}`)
+	// The volcanoes come from the latest snapshot.
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommand, "status", ""))
+	d.wants(t, "a command without a volcano", `app: |Elevated volcanoes`, `id: {"type":5}`)
+
+	usgsClient := b.client
+	b.client = ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("usgs is down")
+	})}))
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommand, "activity", ""))
+	d.wants(t, "a command USGS fails", `app: |USGS is not answering right now`, `id: {"type":5}`)
+	b.client = usgsClient
+
+	b.handle(ctx, s, clicked("webcam", "c2"))
+	d.wants(t, "a webcam picked", `app: |"title":"Cam [c2]"|"value":"c2","description":"","default":true`, `id: {"type":6}`)
+	b.handle(ctx, s, clicked("webcam", "gone"))
+	d.wants(t, "a webcam that is gone picked")
+
+	b.handle(ctx, s, clicked("quiz:3:3"))
+	d.wants(t, "a right quiz answer", `id: |"type":7|It was Charlie|http://v/3|got it right|attachment://quiz.jpg|"components":[]`)
+	if got := b.scores["server"]["ann"]; got != (score{3, 6}) {
+		t.Errorf("got %+v as the score of ann, want one right more than 2 out of 5", got)
+	}
+	b.handle(ctx, s, clicked("quiz:3:2"))
+	d.wants(t, "a wrong quiz answer", `id: |"type":7|It was Charlie|said Bravo.`)
+	if got := b.scores["server"]["ann"]; got != (score{3, 7}) {
+		t.Errorf("got %+v as the score of ann, want one wrong more", got)
+	}
+	var scores map[string]map[string]score
+	if data, _ := os.ReadFile(scoresFile); json.Unmarshal(data, &scores) != nil || scores["server"]["ann"] != (score{3, 7}) {
+		t.Errorf("got %v saved, want the new score of ann", scores)
+	}
+	if left, _ := filepath.Glob("*.tmp"); len(left) != 0 {
+		t.Errorf("got %v left behind by the saves", left)
+	}
+	// In a direct message there is a user and no server to keep a score for.
+	direct := clicked("quiz:3:3")
+	direct.GuildID, direct.Member, direct.User = "", nil, &discordgo.User{ID: "zed"}
+	b.handle(ctx, s, direct)
+	d.wants(t, "a quiz answer in a direct message", `id: |got it right`)
+	if len(b.scores) != 2 || len(b.scores["server"]) != 4 {
+		t.Errorf("got scores %v, want none kept for a direct message", b.scores)
+	}
+
+	// An answer Discord refuses is told to the user, here for a link with a space.
+	spaced := *snap
+	spaced.infos = maps.Clone(snap.infos)
+	charlie := spaced.infos["3"]
+	charlie.URL = "http://v/3 spaced"
+	spaced.infos["3"] = charlie
+	b.current.Store(&spaced)
+	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommand, "volcano", "3"))
+	d.wants(t, "a command with an answer Discord refuses", `app: {"content":"Something went wrong on my side`, `id: {"type":5}`)
+	b.handle(ctx, s, clicked("quiz:3:3"))
+	d.wants(t, "a quiz answer Discord refuses", `id: |"type":4|Something went wrong on my side|"flags":64`)
+	b.current.Store(snap)
+
 	drawn, _, err := volcanoMap(ctx, b.client, snap, "Hawaii")
 	if err != nil {
 		t.Fatal(err)
@@ -442,8 +525,11 @@ func TestCommands(t *testing.T) {
 	}
 }
 
-// discord stands in for Discord: it keeps what is posted in each channel, as
-// "channel: message", and refuses the channel "nope".
+// discord stands in for Discord: it keeps what is posted in each channel, or
+// answered to an interaction or its application, as "channel: message". Like
+// the real one it refuses a link with a space, and it refuses the channel "nope".
+var spacedLink = regexp.MustCompile(`"url":"[^"]* `)
+
 type discord struct {
 	mu     sync.Mutex
 	posted []string
@@ -456,8 +542,8 @@ func (d *discord) session() *discordgo.Session {
 		// The path is /api/v9/channels/<channel>/messages.
 		channel := strings.Split(r.URL.Path, "/")[4]
 		res := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}, Request: r}
-		if channel == "nope" {
-			res.StatusCode = http.StatusForbidden
+		if channel == "nope" || spacedLink.Match(body) {
+			res.StatusCode = http.StatusBadRequest
 			return res, nil
 		}
 		d.mu.Lock()
@@ -468,7 +554,8 @@ func (d *discord) session() *discordgo.Session {
 	return s
 }
 
-// wants checks what was posted since the last call: one message per text, holding it.
+// wants checks what was posted since the last call: one message per text,
+// holding each of its parts, and none of those that start with a "!".
 func (d *discord) wants(t *testing.T, when string, texts ...string) {
 	t.Helper()
 	d.mu.Lock()
@@ -482,8 +569,8 @@ func (d *discord) wants(t *testing.T, when string, texts ...string) {
 	slices.Sort(posted)
 	for i, text := range texts {
 		for _, part := range strings.Split(text, "|") {
-			if !strings.Contains(posted[i], part) {
-				t.Errorf("%s: got %s, want %q in it", when, posted[i], part)
+			if absent, ok := strings.CutPrefix(part, "!"); ok == strings.Contains(posted[i], absent) {
+				t.Errorf("%s: got %s, want %q", when, posted[i], part)
 			}
 		}
 	}
