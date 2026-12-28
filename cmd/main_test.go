@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
@@ -53,7 +55,21 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		images = append(images, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d,"isNighttimeInd":%q}`, name, unix-int64(35-i)*600, night))
 	}
 
+	gray := func(y uint8) string {
+		var encoded bytes.Buffer
+		filled := image.NewRGBA(image.Rect(0, 0, 80, 60))
+		draw.Draw(filled, filled.Bounds(), image.NewUniform(color.Gray{y}), image.Point{}, draw.Src)
+		jpeg.Encode(&encoded, filled, nil)
+		return encoded.String()
+	}
+
 	bodies := map[string]string{
+		"/c1.jpg":     gray(minBrightness + 3),
+		"/bright.jpg": gray(minBrightness + 3),
+		"/dim.jpg":    gray(minBrightness - 3),
+		// Newest first: too close to the newest image, dim, bright, and too old to be looked at.
+		"/imageApi/webcam/c2/": fmt.Sprintf(`{"images":[{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/dim.jpg","imageTimestamp":%d},
+			{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}]}`, unix-hour, unix-4*hour, unix-8*hour, unix-12*hour),
 		"/day.jpg":          picture.String(),
 		"/MapServer/export": basemap.String(),
 		"/getMonitoredVolcanoes": marshal([]volcano{
@@ -176,6 +192,7 @@ func TestCommands(t *testing.T) {
 		alertChannels: map[string]string{"server": "alerts", "other": "nope"},
 		digests:       map[string]digest{"server": {Channel: "digest", Hour: 8}},
 		follows:       map[string]follow{"here": {Guild: "server", Name: "Cam [c3]", Minutes: 30}, "there": {Guild: "other"}},
+		daylit:        map[string]daylit{},
 		scores:        map[string]map[string]score{"server": {"ann": {2, 5}, "bob": {4, 4}, "cy": {2, 3}, "dan": {0, 1}}, "other": {"dee": {9, 9}}},
 	}
 	snap, err := load(ctx, b.client)
@@ -196,15 +213,15 @@ func TestCommands(t *testing.T) {
 		},
 		"volcano 3": {
 			"Charlie\nhttp://v/3\nCharlie is a volcano.", "Status: 🟠 [WATCH / ORANGE](http://n/3)", "Elevation: 3000 m",
-			"Region: Alaska", "Threat: Very High Threat", "AVO, live from Cam [c3]", "http://ashcam/c3.jpg",
+			"Region: Alaska", "Threat: Very High Threat", "AVO, seen from Cam [c3]", "http://ashcam/c3.jpg",
 		},
-		"volcano zulu":        {"Zulu", "Status: 🟢 NORMAL / GREEN", "Elevation: 100 m", "Threat: Low Threat", "http://v/zulu.jpg", "!Region", "!live from"},
+		"volcano zulu":        {"Zulu", "Status: 🟢 NORMAL / GREEN", "Elevation: 100 m", "Threat: Low Threat", "http://v/zulu.jpg", "!Region", "!seen from"},
 		"volcano nope":        {"I don't know that volcano"},
 		"random":              {"Charlie"},
 		"webcam CHARLIE":      {"Cam [c3]", "http://ashcam/c3.jpg", "Cam [c1]", "Cam [c2]", "!Cam [b1]"},
 		"webcam 2":            {"I have nothing to show for Bravo here"},
 		"webcams 3":           {"Cam [c3]", "!Cam [c1]\n", "Pick a webcam", `"value":"c3"`, `"default":true`, `"value":"c1"`, `"default":false`, `"value":"c2"`},
-		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], now", "http://ashcam/c3.jpg"},
+		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
 		"compare 2":           {"I have nothing to show for Bravo here"},
 		"timelapse 3":         {"Cam [c3]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 20 frames of (400,300)"},
 		"month 3":             {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
@@ -220,8 +237,8 @@ func TestCommands(t *testing.T) {
 		"map":                 {"Monitored volcanoes, Hawaii", "**1.** 🟡 **Bravo**: [ADVISORY / YELLOW]", "**2.** 🔴 **Delta**", "!Charlie", "map.jpg"},
 		"map region=Alaska":   {"Monitored volcanoes, Alaska", "**1.** 🟠 **Charlie**", "!Delta"},
 		"nearby 5":            {"USGS has no located webcam within 100 km of Alpha."},
-		"nearby 5 radius=200": {"Webcams within 200 km of Alpha", "**Cam [c3]**, 1", " km, last image <t:", "Live from Cam [c3]", "!Cam [c1]"},
-		"nearby 2":            {"Webcams within 100 km of Bravo", at("**[Cam (b1)](http://ashcam/now.jpg)**, 11 km, last image <t:%d:R>", 2*day), "!Live from"},
+		"nearby 5 radius=200": {"Webcams within 200 km of Alpha", "**Cam [c3]**, 1", " km, last image <t:", "Seen from Cam [c3]", "!Cam [c1]"},
+		"nearby 2":            {"Webcams within 100 km of Bravo", at("**[Cam (b1)](http://ashcam/now.jpg)**, 11 km, last image <t:%d:R>", 2*day), "!Seen from"},
 		"follows": {
 			"Alert level changes are posted in <#alerts>.\nThe digest is posted in <#digest> every day at 08:00 UTC.\n",
 			"**Cam [c3]** is followed in <#here>, 30 minutes apart at least.", "!there", "!nope",
@@ -231,7 +248,7 @@ func TestCommands(t *testing.T) {
 			"**Low Threat**: 2 volcanoes\n**Very Low Threat**: 0 volcanoes",
 		},
 		"eruptions": {
-			"🔴 Delta, WARNING / RED\nhttp://n/4\n" + at("Since <t:%d:R>.", hour), "🟠 Charlie, WATCH / ORANGE\nhttp://n/3\nLava flows.\nLive from Cam [c3]", "!Bravo",
+			"🔴 Delta, WARNING / RED\nhttp://n/4\n" + at("Since <t:%d:R>.", hour), "🟠 Charlie, WATCH / ORANGE\nhttp://n/3\nLava flows.\nSeen from Cam [c3]", "!Bravo",
 		},
 		"history 3": {
 			"Charlie over the last year", at("🟠 <t:%d:D> **[WATCH / ORANGE](http://vona/3b)**\nLava flows.\n\n🟡", 3*day),
@@ -265,7 +282,7 @@ func TestCommands(t *testing.T) {
 
 	notices, _ := vonas(ctx)
 	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{digestEmbed(snap, notices)}},
-		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Live from Cam [c3]", "!vona/3")
+		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c3]", "!vona/3")
 
 	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
 	old := &snapshot{volcanoes: []volcano{
@@ -273,6 +290,31 @@ func TestCommands(t *testing.T) {
 	}}
 	check(t, "alerts", reply{embeds: alertEmbeds(old, snap)},
 		"🟠 Charlie is now WATCH / ORANGE\nhttp://n/3\nIt was ADVISORY / YELLOW.\nhttp://ashcam/c3.jpg", "🔴 Delta is now WARNING / RED\nhttp://n/4\nIt was WATCH / RED.", "!Bravo", "!Alpha")
+
+	// The newest image of c1 is bright, c2 was last bright 8 hours ago, and c3
+	// has nothing better than its newest image.
+	embeds := webcamEmbeds(snap.webcams["3"], 0)
+	b.brighten(ctx, snap, append(embeds, &discordgo.MessageEmbed{}))
+	for _, e := range embeds {
+		want := map[string]string{"Cam [c1]": at("http://ashcam/c1.jpg %d", hour), "Cam [c2]": at("http://ashcam/bright.jpg %d", 8*hour), "Cam [c3]": at("http://ashcam/c3.jpg %d", 1800)}[e.Title]
+		taken, _ := time.Parse(time.RFC3339, e.Timestamp)
+		if got := fmt.Sprint(e.Image.URL, " ", taken.Unix()); got != want {
+			t.Errorf("%s: got image %s, want %s", e.Title, got, want)
+		}
+	}
+	// What was found is kept until the webcam has a new image.
+	c2 := snap.webcams["3"][2]
+	b.daylit["c2"] = daylit{image: ashcam.Image{URL: "kept"}, found: true}
+	if img, _ := b.daylight(ctx, c2); img.URL != "kept" {
+		t.Errorf("got %s, want the image found before", img.URL)
+	}
+	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "stale"}, found: true}
+	if img, ok := b.daylight(ctx, c2); img.URL != "http://ashcam/bright.jpg" || !ok {
+		t.Errorf("got %s, want a new look for a new image", img.URL)
+	}
+	if img, ok := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || ok {
+		t.Errorf("got %s %t for a webcam without a bright image", img.URL, ok)
+	}
 
 	// The API flags the afternoon as night, the sun of the webcam knows better.
 	cam, _ := snap.sunWebcam(snap.volcanoes[1])

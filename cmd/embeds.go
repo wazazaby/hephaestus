@@ -54,7 +54,7 @@ func volcanoEmbed(snap *snapshot, v volcano) *discordgo.MessageEmbed {
 
 	if cams := snap.webcams[v.VNum]; len(cams) > 0 {
 		embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
-		embed.Footer.Text += ", live from " + cams[0].Name
+		embed.Footer.Text += ", seen from " + cams[0].Name
 		embed.Timestamp = cams[0].NewestImage.Time.Format(time.RFC3339)
 	} else if info.ImageURL != "" {
 		embed.Image = &discordgo.MessageEmbedImage{URL: info.ImageURL}
@@ -111,7 +111,7 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 		top := slices.MaxFunc(watched, func(a, b volcano) int { return cmp.Compare(rank(a.ColorCode), rank(b.ColorCode)) })
 		cam := snap.webcams[top.VNum][0]
 		embed.Image = &discordgo.MessageEmbedImage{URL: cam.NewestImage.URL}
-		embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + cam.Name}
+		embed.Footer = &discordgo.MessageEmbedFooter{Text: "Seen from " + cam.Name}
 	}
 	return embed
 }
@@ -137,7 +137,7 @@ func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
 		}
 		if cams := snap.webcams[v.VNum]; len(cams) > 0 {
 			embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
-			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + cams[0].Name}
+			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Seen from " + cams[0].Name}
 		}
 		embeds = append(embeds, embed)
 	}
@@ -391,7 +391,7 @@ func nearbyEmbed(v volcano, info volcanoInfo, near []ashcam.Webcam, radius float
 
 		if embed.Image == nil && time.Since(w.NewestImage.Time) < 24*time.Hour {
 			embed.Image = &discordgo.MessageEmbedImage{URL: w.NewestImage.URL}
-			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Live from " + w.Name}
+			embed.Footer = &discordgo.MessageEmbedFooter{Text: "Seen from " + w.Name}
 			embed.Timestamp = w.NewestImage.Time.Format(time.RFC3339)
 		}
 	}
@@ -419,7 +419,7 @@ func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 			Image: &discordgo.MessageEmbedImage{URL: w.ClearImageURL},
 		},
 		{
-			Title:     w.Name + ", now",
+			Title:     w.Name + ", latest",
 			Color:     color,
 			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
 			Timestamp: w.NewestImage.Time.Format(time.RFC3339),

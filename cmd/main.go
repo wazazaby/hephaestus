@@ -39,6 +39,7 @@ func main() {
 		alertChannels: map[string]string{},
 		digests:       map[string]digest{},
 		scores:        map[string]map[string]score{},
+		daylit:        map[string]daylit{},
 		follows:       map[string]follow{},
 		stops:         map[string]context.CancelFunc{},
 	}
