@@ -14,6 +14,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -207,6 +208,8 @@ func check(t *testing.T, name string, r reply, want ...string) {
 }
 
 func TestCommands(t *testing.T) {
+	// The bot saves its files where it runs.
+	t.Chdir(t.TempDir())
 	ctx, unix := t.Context(), time.Now().Unix()
 	b := &bot{
 		logger:        zap.NewNop(),
@@ -235,14 +238,15 @@ func TestCommands(t *testing.T) {
 		},
 		"volcano 3": {
 			"Charlie\nhttp://v/3\nCharlie is a volcano.", "Status: 🟠 [WATCH / ORANGE](http://n/3)", "Elevation: 3000 m",
-			"Region: Alaska", "Threat: Very High Threat", "AVO, seen from Cam [c3]", "http://ashcam/c3.jpg",
+			"Region: Alaska", "Threat: Very High Threat", "AVO, seen from Cam [c1]", "http://ashcam/c1.jpg",
 		},
-		"volcano zulu":        {"Zulu", "Status: 🟢 NORMAL / GREEN", "Elevation: 100 m", "Threat: Low Threat", "http://v/zulu.jpg", "!Region", "!seen from"},
-		"volcano nope":        {"I don't know that volcano"},
-		"random":              {"Charlie"},
-		"webcam CHARLIE":      {"Cam [c3]", "http://ashcam/c3.jpg", "Cam [c1]", "Cam [c2]", "!Cam [b1]"},
+		"volcano zulu": {"Zulu", "Status: 🟢 NORMAL / GREEN", "Elevation: 100 m", "Threat: Low Threat", "http://v/zulu.jpg", "!Region", "!seen from"},
+		"volcano nope": {"I don't know that volcano"},
+		"random":       {"Charlie"},
+		// The webcams with a clear image come first, the black one last.
+		"webcam CHARLIE":      {"Cam [c1]", "http://ashcam/c1.jpg", "Cam [c2]", "Cam [c3]", "!Cam [b1]"},
 		"webcam 2":            {"I have nothing to show for Bravo here"},
-		"webcams 3":           {"Cam [c3]", "!Cam [c1]\n", "Pick a webcam", `"value":"c3"`, `"default":true`, `"value":"c1"`, `"default":false`, `"value":"c2"`},
+		"webcams 3":           {"Cam [c1]", "!Cam [c3]\n", "Pick a webcam", `"value":"c1"`, `"default":true`, `"value":"c2"`, `"default":false`, `"value":"c3"`},
 		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
 		"compare 2":           {"I have nothing to show for Bravo here"},
 		"timelapse 3":         {"Cam [c3]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 20 frames of (400,300)"},
@@ -326,26 +330,32 @@ func TestCommands(t *testing.T) {
 	}
 	// What was found is kept until the webcam has a new image.
 	c2 := snap.webcams["3"][2]
-	b.daylit["c2"] = daylit{image: ashcam.Image{URL: "kept"}, detail: 1}
+	b.daylit["c2"] = daylit{URL: "kept", Detail: 1}
 	if img, _ := b.daylight(ctx, c2); img.URL != "kept" {
 		t.Errorf("got %s, want the image found before", img.URL)
 	}
-	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "stale"}, detail: 1}
-	if img, ok := b.daylight(ctx, c2); img.URL != "http://ashcam/clear.jpg" || !ok {
+	b.daylit["c2"] = daylit{Newest: 9, URL: "stale", Detail: 1}
+	if img, detail := b.daylight(ctx, c2); img.URL != "http://ashcam/clear.jpg" || detail < clear {
 		t.Errorf("got %s, want a new look for a new image", img.URL)
 	}
 	// A new image within two hours of the last look only competes with what that look found.
-	b.daylit["c2"] = daylit{newest: 9, image: ashcam.Image{URL: "found"}, detail: 5, scanned: time.Now().Add(-time.Hour)}
-	if img, ok := b.daylight(ctx, c2); img.URL != "found" || !ok {
-		t.Errorf("got %s %t, want the image of the last look", img.URL, ok)
+	b.daylit["c2"] = daylit{Newest: 9, URL: "found", Detail: 5, Scanned: time.Now().Add(-time.Hour)}
+	if img, detail := b.daylight(ctx, c2); img.URL != "found" || detail != 5 {
+		t.Errorf("got %s %v, want the image of the last look", img.URL, detail)
 	}
-	if img, ok := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || ok {
-		t.Errorf("got %s %t for a webcam without a bright image", img.URL, ok)
+	if img, detail := b.daylight(ctx, snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || detail != 0 {
+		t.Errorf("got %s %v for a webcam without a bright image", img.URL, detail)
+	}
+
+	// What was found is saved for the next run.
+	var saved map[string]daylit
+	if data, _ := os.ReadFile(daylitFile); json.Unmarshal(data, &saved) != nil || saved["c2"].URL != "found" || !saved["c2"].Scanned.Equal(b.daylit["c2"].Scanned) || saved["c1"].URL != "http://ashcam/c1.jpg" {
+		t.Errorf("got %+v saved, want what the bot holds", saved)
 	}
 
 	b1 := snap.catalog[slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "b1" })]
-	if img, ok := b.daylight(ctx, b1); img.URL != "http://ashcam/foggy.jpg" || !ok {
-		t.Errorf("got %s %t, want the foggy image of a webcam without a clear one", img.URL, ok)
+	if img, detail := b.daylight(ctx, b1); img.URL != "http://ashcam/foggy.jpg" || detail <= 0 || detail >= clear {
+		t.Errorf("got %s %v, want the foggy image of a webcam without a clear one", img.URL, detail)
 	}
 
 	// What ended a context comes back in the error.

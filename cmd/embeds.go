@@ -29,7 +29,7 @@ func colorOf(code string) (int, string) {
 	return 0x95a5a6, "⚪"
 }
 
-func volcanoEmbed(snap *snapshot, v volcano) *discordgo.MessageEmbed {
+func volcanoEmbed(snap *snapshot, v volcano, cams []ashcam.Webcam) *discordgo.MessageEmbed {
 	info := snap.infos[v.VNum]
 
 	color, emoji := colorOf(v.ColorCode)
@@ -51,7 +51,7 @@ func volcanoEmbed(snap *snapshot, v volcano) *discordgo.MessageEmbed {
 		embed.Fields = append(embed.Fields, &discordgo.MessageEmbedField{Name: "Threat", Value: info.Threat, Inline: true})
 	}
 
-	if cams := snap.webcams[v.VNum]; len(cams) > 0 {
+	if len(cams) > 0 {
 		embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
 		embed.Footer.Text += ", seen from " + cams[0].Name
 		embed.Timestamp = cams[0].NewestImage.Time.Format(time.RFC3339)

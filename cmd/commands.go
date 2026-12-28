@@ -149,6 +149,9 @@ const (
 	followsFile = "follows.json"
 	digestsFile = "digests.json"
 	scoresFile  = "scores.json"
+	daylitFile  = "daylit.json"
+	// clear is the [detail] from which an image shows its volcano well.
+	clear = 12
 	// minBrightness is the mean brightness, out of 255, under which an image is black.
 	minBrightness = 72
 )
@@ -191,10 +194,11 @@ type bot struct {
 }
 
 type daylit struct {
-	newest  int
-	image   ashcam.Image
-	detail  float64
-	scanned time.Time
+	Newest  int       `json:"newest"`
+	URL     string    `json:"url"`
+	Taken   time.Time `json:"taken"`
+	Detail  float64   `json:"detail"`
+	Scanned time.Time `json:"scanned"`
 }
 
 // score is how a member does at the quiz.
@@ -286,7 +290,10 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	} else {
 		b.logger.Info("command answered", used...)
 	}
-	b.brighten(ctx, snap, r.embeds)
+	// The images of /activity are the ones USGS flagged, they stay as they are.
+	if data.Name != "activity" {
+		b.brighten(ctx, snap, r.embeds)
+	}
 	edit := discordgo.WebhookEdit{Files: r.files}
 	if r.content != "" {
 		edit.Content = &r.content
@@ -402,6 +409,9 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	color, _ := colorOf(v.ColorCode)
 	cams := snap.webcams[v.VNum]
+	if slices.Contains([]string{"volcano", "random", "webcam", "webcams"}, data.Name) {
+		cams = b.clearest(ctx, cams)
+	}
 
 	switch data.Name {
 	case "webcam":
@@ -466,9 +476,12 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		if o, ok := option(data, "every"); ok {
 			minutes = o.IntValue()
 		}
-		return reply{content: b.setFollow(botCtx, s, i, &cams[0], minutes)}, nil
+		// The image posted right away is one that shows something.
+		w := cams[0]
+		w.NewestImage, _ = b.daylight(ctx, w)
+		return reply{content: b.setFollow(botCtx, s, i, &w, minutes)}, nil
 	}
-	return reply{embeds: []*discordgo.MessageEmbed{volcanoEmbed(snap, v)}}, nil
+	return reply{embeds: []*discordgo.MessageEmbed{volcanoEmbed(snap, v, cams)}}, nil
 }
 
 // quiz shows a webcam image and four volcanoes to pick its own from.
@@ -481,7 +494,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
 	answer, shown := watched[0], snap.webcams[watched[0].VNum][0].NewestImage
 	for _, v := range watched[:4] {
-		if img, ok := b.daylight(ctx, snap.webcams[v.VNum][0]); ok {
+		if img, detail := b.daylight(ctx, snap.webcams[v.VNum][0]); detail > 0 {
 			answer, shown = v, img
 			break
 		}
@@ -534,31 +547,30 @@ func (b *bot) look(ctx context.Context, img ashcam.Image) float64 {
 }
 
 // daylight returns the image of the last 24 hours of a webcam that shows the
-// most, and whether one shows anything: night images are black, which USGS
+// most, and its [detail], 0 when none shows anything: night images are black, which USGS
 // can't tell for the webcams it has no coordinates of, and fog hides the rest.
-func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool) {
+func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, float64) {
 	b.mu.Lock()
 	known, ok := b.daylit[w.Code]
 	b.mu.Unlock()
-	if ok && known.newest == w.NewestImage.ID {
-		return known.image, known.detail > 0
+	if ok && known.Newest == w.NewestImage.ID {
+		return ashcam.Image{URL: known.URL, Time: known.Taken}, known.Detail
 	}
 
-	const clear = 12
-	best, image, scanned := b.look(ctx, w.NewestImage), w.NewestImage, known.scanned
+	best, image, scanned := b.look(ctx, w.NewestImage), w.NewestImage, known.Scanned
 	switch {
 	case best >= clear:
 	// The images in between were looked at already.
 	case time.Since(scanned) < 2*time.Hour:
-		if known.detail > best {
-			best, image = known.detail, known.image
+		if known.Detail > best {
+			best, image = known.Detail, ashcam.Image{URL: known.URL, Time: known.Taken}
 		}
 	default:
 		scanned = time.Now()
 		images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 		if err != nil {
 			b.logger.Warn("unable to look for a daylight image", zap.String("webcam", w.Code), zap.Error(err))
-			return w.NewestImage, best > 0
+			return w.NewestImage, best
 		}
 		// One image every two hours is enough to land in the day.
 		last := w.NewestImage.Time
@@ -577,9 +589,32 @@ func (b *bot) daylight(ctx context.Context, w ashcam.Webcam) (ashcam.Image, bool
 	}
 
 	b.mu.Lock()
-	b.daylit[w.Code] = daylit{newest: w.NewestImage.ID, image: image, detail: best, scanned: scanned}
+	b.daylit[w.Code] = daylit{Newest: w.NewestImage.ID, URL: image.URL, Taken: image.Time, Detail: best, Scanned: scanned}
+	b.save(daylitFile, b.daylit)
 	b.mu.Unlock()
-	return image, best > 0
+	return image, best
+}
+
+// clearest puts first the webcams that show something, then the foggy ones,
+// then the black ones, among the four a command shows at most.
+func (b *bot) clearest(ctx context.Context, cams []ashcam.Webcam) []ashcam.Webcam {
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking for the clearest webcam took more than a minute"))
+	defer cancel()
+	shown := cams[:min(len(cams), 4)]
+	details := make([]float64, len(shown))
+	var wg sync.WaitGroup
+	for i, w := range shown {
+		wg.Go(func() { _, details[i] = b.daylight(ctx, w) })
+	}
+	wg.Wait()
+	detail := make(map[string]float64, len(shown))
+	for i, w := range shown {
+		// Past clear, a busier view is not a better one.
+		detail[w.Code] = min(details[i], clear)
+	}
+	sorted := slices.Clone(cams)
+	slices.SortStableFunc(sorted[:len(shown)], func(a, b ashcam.Webcam) int { return cmp.Compare(detail[b.Code], detail[a.Code]) })
+	return sorted
 }
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
@@ -596,7 +631,7 @@ func (b *bot) brighten(ctx context.Context, snap *snapshot, embeds []*discordgo.
 			continue
 		}
 		wg.Go(func() {
-			if img, ok := b.daylight(ctx, snap.catalog[idx]); ok && img.URL != embed.Image.URL {
+			if img, detail := b.daylight(ctx, snap.catalog[idx]); detail > 0 && img.URL != embed.Image.URL {
 				embed.Image.URL = img.URL
 				embed.Timestamp = img.Time.Format(time.RFC3339)
 			}

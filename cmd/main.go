@@ -58,7 +58,7 @@ func main() {
 	b.current.Store(snap)
 	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
 
-	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests, scoresFile: &b.scores} {
+	for file, into := range map[string]any{alertsFile: &b.alertChannels, followsFile: &b.follows, digestsFile: &b.digests, scoresFile: &b.scores, daylitFile: &b.daylit} {
 		if saved, err := os.ReadFile(file); err == nil {
 			if err := json.Unmarshal(saved, into); err != nil {
 				logger.Fatal("unable to parse saved file", zap.String("file", file), zap.Error(err))

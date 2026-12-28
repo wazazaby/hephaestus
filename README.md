@@ -29,7 +29,8 @@ A Discord bot about volcanoes. Webcam images come from the USGS Ashcam API throu
 - `/follows` what `/alerts`, `/digest` and `/follow` have set up in the server (needs Manage Server)
 
 What `/alerts`, `/digest` and `/follow` set up is saved in `alerts.json`, `digests.json` and
-`follows.json`, and the quiz scores in `scores.json`, next to where the bot runs.
+`follows.json`, the quiz scores in `scores.json` and the clear image found for each webcam in
+`daylit.json`, next to where the bot runs.
 
 ## Running
 
