@@ -313,6 +313,27 @@ func TestCommands(t *testing.T) {
 		check(t, typed, r, want...)
 	}
 
+	// The quiz shows the clear image among four volcanoes, or the one that shows
+	// the most, without the edges the webcams print their name on.
+	for answer, pictures := range map[string][]string{"4": {"dim", "foggy", "bright", "c1"}, "2": {"dim", "foggy", "bright", "dim"}} {
+		quizzed := &snapshot{volcanoes: snap.volcanoes[:4], webcams: map[string][]ashcam.Webcam{}}
+		for i, picture := range pictures {
+			code := fmt.Sprint("quiz", answer, i)
+			quizzed.webcams[snap.volcanoes[i].VNum] = []ashcam.Webcam{{Code: code, NewestImage: ashcam.Image{ID: 1, URL: "http://ashcam/" + picture + ".jpg"}}}
+		}
+		r, err := b.quiz(ctx, quizzed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shown, err := jpeg.Decode(r.files[0].Reader); err != nil || shown.Bounds() != image.Rect(0, 0, 160, 104) {
+			t.Fatalf("got a quiz image that is not 160 by 104, error %v, want 8 of its 120 lines cut at the top and the bottom", err)
+		}
+		check(t, "quiz", r, "Which volcano is this?", "attachment://quiz.jpg", "quiz.jpg", `"custom_id":"quiz:`+answer+":")
+		for _, v := range quizzed.volcanoes {
+			check(t, "quiz", r, `"label":"`+v.Name+`"`, `"custom_id":"quiz:`+answer+":"+v.VNum+`"`)
+		}
+	}
+
 	// The 35 images of the last day of c3 are sampled down.
 	if animation, err := timelapse(ctx, b.client, snap.webcams["3"][0]); err != nil {
 		t.Error(err)

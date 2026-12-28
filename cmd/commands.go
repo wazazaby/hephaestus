@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"maps"
 	"math/rand/v2"
@@ -490,12 +491,15 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	if len(watched) < 4 {
 		return reply{content: "Too few volcanoes have a recent image for a quiz right now."}, nil
 	}
-	// A night image is a black rectangle, nobody can tell those apart.
+	// Nobody can tell black or foggy images apart: the first clear one of four
+	// volcanoes is shown, or the one that shows the most.
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
-	answer, shown := watched[0], snap.webcams[watched[0].VNum][0].NewestImage
+	answer, shown, best := watched[0], snap.webcams[watched[0].VNum][0].NewestImage, 0.0
 	for _, v := range watched[:4] {
-		if img, detail := b.daylight(ctx, b.clearest(ctx, snap.webcams[v.VNum])[0]); detail > 0 {
-			answer, shown = v, img
+		if img, detail := b.daylight(ctx, b.clearest(ctx, snap.webcams[v.VNum])[0]); detail > best {
+			answer, shown, best = v, img, detail
+		}
+		if best >= clear {
 			break
 		}
 	}
@@ -514,6 +518,20 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	if err != nil {
 		return reply{}, fmt.Errorf("unable to download quiz image, err: %w", err)
 	}
+	decoded, err := jpeg.Decode(bytes.NewReader(picture))
+	if err != nil {
+		return reply{}, fmt.Errorf("unable to decode quiz image, err: %w", err)
+	}
+	// The webcams print their name along the top or the bottom of their images.
+	frame := decoded.Bounds()
+	margin := frame.Dy() * 7 / 100
+	frame.Min.Y, frame.Max.Y = frame.Min.Y+margin, frame.Max.Y-margin
+	var cropped bytes.Buffer
+	if err := jpeg.Encode(&cropped, decoded.(interface {
+		SubImage(image.Rectangle) image.Image
+	}).SubImage(frame), nil); err != nil {
+		return reply{}, fmt.Errorf("unable to encode quiz image, err: %w", err)
+	}
 	var buttons []discordgo.MessageComponent
 	for _, v := range choices {
 		buttons = append(buttons, discordgo.Button{
@@ -523,7 +541,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 		})
 	}
 	return reply{
-		files: []*discordgo.File{{Name: "quiz.jpg", ContentType: "image/jpeg", Reader: bytes.NewReader(picture)}},
+		files: []*discordgo.File{{Name: "quiz.jpg", ContentType: "image/jpeg", Reader: &cropped}},
 		embeds: []*discordgo.MessageEmbed{{
 			Title: "Which volcano is this?",
 			Color: 0x3498db,
