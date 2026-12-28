@@ -118,11 +118,8 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 // eruptionEmbeds shows the volcanoes at ORANGE or RED, the most active first,
 // each with what its latest notice says and a live view when it has one.
 func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
-	erupting := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return rank(v.ColorCode) < rank("ORANGE") })
-	slices.SortStableFunc(erupting, func(a, b volcano) int { return byRank(b, a) })
-
 	var embeds []*discordgo.MessageEmbed
-	for _, v := range erupting[:min(len(erupting), 4)] {
+	for _, v := range snap.erupting() {
 		color, emoji := colorOf(v.ColorCode)
 		embed := &discordgo.MessageEmbed{
 			Title:       fmt.Sprintf("%s %s, %s / %s", emoji, v.Name, v.AlertLevel, v.ColorCode),

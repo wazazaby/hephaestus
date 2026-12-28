@@ -136,6 +136,13 @@ func (s *snapshot) withWebcams() []volcano {
 	return slices.DeleteFunc(slices.Clone(s.volcanoes), func(v volcano) bool { return len(s.webcams[v.VNum]) == 0 })
 }
 
+// erupting returns the volcanoes at ORANGE or RED, the most active first, four at most.
+func (s *snapshot) erupting() []volcano {
+	erupting := slices.DeleteFunc(slices.Clone(s.volcanoes), func(v volcano) bool { return rank(v.ColorCode) < rank("ORANGE") })
+	slices.SortStableFunc(erupting, func(a, b volcano) int { return byRank(b, a) })
+	return erupting[:min(len(erupting), 4)]
+}
+
 func hasClearImage(w ashcam.Webcam) bool { return w.ClearImageURL != "" }
 
 // retryTransport is there because about one USGS request in ten hangs for 20

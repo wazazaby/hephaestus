@@ -13,13 +13,16 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -249,7 +252,7 @@ func TestCommands(t *testing.T) {
 		"webcams 3":           {"Cam [c1]", "!Cam [c3]\n", "Pick a webcam", `"value":"c1"`, `"default":true`, `"value":"c2"`, `"default":false`, `"value":"c3"`},
 		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
 		"compare 2":           {"I have nothing to show for Bravo here"},
-		"timelapse 3":         {"Cam [c3]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 20 frames of (400,300)"},
+		"timelapse 3":         {"Cam [c1]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 1 frames of (400,300)"},
 		"month 3":             {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
 		"notice 3":            {"Charlie\nhttp://n/3\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
 		"notice 5":            {"I have nothing to show for Alpha here"},
@@ -274,7 +277,7 @@ func TestCommands(t *testing.T) {
 			"**Low Threat**: 2 volcanoes\n**Very Low Threat**: 0 volcanoes",
 		},
 		"eruptions": {
-			"🔴 Delta, WARNING / RED\nhttp://n/4\n" + at("Since <t:%d:R>.", hour), "🟠 Charlie, WATCH / ORANGE\nhttp://n/3\nLava flows.\nSeen from Cam [c3]", "!Bravo",
+			"🔴 Delta, WARNING / RED\nhttp://n/4\n" + at("Since <t:%d:R>.", hour), "🟠 Charlie, WATCH / ORANGE\nhttp://n/3\nLava flows.\nSeen from Cam [c1]", "!Bravo",
 		},
 		"history 3": {
 			"Charlie over the last year", at("🟠 <t:%d:D> **[WATCH / ORANGE](http://vona/3b)**\nLava flows.\n\n🟡", 3*day),
@@ -306,9 +309,15 @@ func TestCommands(t *testing.T) {
 		check(t, typed, r, want...)
 	}
 
-	notices := snap.notices
-	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{digestEmbed(snap, notices)}},
-		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c3]", "!vona/3")
+	// The 35 images of the last day of c3 are sampled down.
+	if animation, err := timelapse(ctx, b.client, snap.webcams["3"][0]); err != nil {
+		t.Error(err)
+	} else {
+		check(t, "timelapse of c3", reply{files: []*discordgo.File{{Name: "timelapse.gif", Reader: animation}}}, "timelapse.gif, 20 frames of (400,300)")
+	}
+
+	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{b.digest(ctx, snap)}},
+		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c1]", "http://ashcam/c1.jpg", "!vona/3")
 
 	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
 	old := &snapshot{volcanoes: []volcano{
@@ -405,5 +414,211 @@ func TestCommands(t *testing.T) {
 				t.Errorf("got color %d %d %d at %s on the map, want %v", r>>8, g>>8, b>>8, at, want)
 			}
 		}
+	}
+}
+
+// discord stands in for Discord: it keeps what is posted in each channel, as
+// "channel: message", and refuses the channel "nope".
+type discord struct {
+	mu     sync.Mutex
+	posted []string
+}
+
+func (d *discord) session() *discordgo.Session {
+	s, _ := discordgo.New("Bot token")
+	s.Client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		// The path is /api/v9/channels/<channel>/messages.
+		channel := strings.Split(r.URL.Path, "/")[4]
+		res := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}, Request: r}
+		if channel == "nope" {
+			res.StatusCode = http.StatusForbidden
+			return res, nil
+		}
+		d.mu.Lock()
+		d.posted = append(d.posted, channel+": "+string(body))
+		d.mu.Unlock()
+		return res, nil
+	})}
+	return s
+}
+
+// wants checks what was posted since the last call: one message per text, holding it.
+func (d *discord) wants(t *testing.T, when string, texts ...string) {
+	t.Helper()
+	d.mu.Lock()
+	posted := d.posted
+	d.posted = nil
+	d.mu.Unlock()
+	if len(posted) != len(texts) {
+		t.Errorf("%s: got %d messages, want %d: %v", when, len(posted), len(texts), posted)
+		return
+	}
+	slices.Sort(posted)
+	for i, text := range texts {
+		for _, part := range strings.Split(text, "|") {
+			if !strings.Contains(posted[i], part) {
+				t.Errorf("%s: got %s, want %q in it", when, posted[i], part)
+			}
+		}
+	}
+}
+
+// The loops run on a fake clock, which starts on 2000-01-01 at midnight UTC.
+func TestLoops(t *testing.T) {
+	// start gives a bot that loaded the volcanoes, and a Discord to post in.
+	start := func(t *testing.T) (*bot, *discord, *snapshot) {
+		t.Chdir(t.TempDir())
+		b := &bot{
+			logger: zap.NewNop(), client: usgs(t, time.Now().Unix()),
+			alertChannels: map[string]string{}, digests: map[string]digest{}, follows: map[string]follow{},
+			stops: map[string]context.CancelCauseFunc{}, daylit: map[string]daylit{},
+		}
+		snap, err := load(t.Context(), b.client, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.current.Store(snap)
+		return b, &discord{}, snap
+	}
+	loops := map[string]func(*testing.T){
+		"follow": func(t *testing.T) {
+			b, d, snap := start(t)
+			s := d.session()
+			here := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{GuildID: "server", ChannelID: "here"}}
+			c1 := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "c1" })
+			// publish gives c1 a new image, as a reload of the volcanoes does.
+			publish := func(id int, name string) {
+				next := *snap
+				next.catalog = slices.Clone(snap.catalog)
+				next.catalog[c1].NewestImage = ashcam.Image{ID: id, URL: "http://ashcam/" + name + ".jpg"}
+				b.current.Store(&next)
+			}
+
+			if got := b.setFollow(t.Context(), s, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{}}, &snap.catalog[c1], 30); got != "Following only works in a server." {
+				t.Errorf("got %q for a follow outside a server", got)
+			}
+			nope := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{GuildID: "server", ChannelID: "nope"}}
+			if got := b.setFollow(t.Context(), s, nope, &snap.catalog[c1], 30); !strings.Contains(got, "I can't post in this channel") || len(b.follows)+len(b.stops) != 0 {
+				t.Errorf("got %q and %v for a follow where the bot can't post", got, b.follows)
+			}
+			if got := b.setFollow(t.Context(), s, here, &snap.catalog[c1], 30); !strings.Contains(got, "Following **Cam [c1]** here") || !strings.Contains(got, "30 minutes apart") {
+				t.Errorf("got %q for a follow", got)
+			}
+			d.wants(t, "following", "here: |Cam [c1]|http://ashcam/c1.jpg")
+			if b.follows["here"] != (follow{Guild: "server", Webcam: "c1", Name: "Cam [c1]", Minutes: 30}) {
+				t.Errorf("got %+v as what is followed", b.follows)
+			}
+			var saved map[string]follow
+			if data, _ := os.ReadFile(followsFile); json.Unmarshal(data, &saved) != nil || saved["here"] != b.follows["here"] {
+				t.Errorf("got %v saved, want the follow", saved)
+			}
+
+			time.Sleep(90 * time.Second)
+			d.wants(t, "without a new image")
+			publish(2, "clear")
+			time.Sleep(time.Minute)
+			d.wants(t, "with a new image", "here: |Cam [c1]|http://ashcam/clear.jpg")
+			publish(3, "foggy")
+			time.Sleep(10 * time.Minute)
+			d.wants(t, "with a new image too soon")
+			time.Sleep(25 * time.Minute)
+			d.wants(t, "30 minutes after the last one", "here: |http://ashcam/foggy.jpg")
+			publish(4, "dim")
+			time.Sleep(40 * time.Minute)
+			d.wants(t, "with a black image")
+
+			// Following another webcam here replaces this one.
+			if got := b.setFollow(t.Context(), s, here, &snap.catalog[c1+1], 5); !strings.Contains(got, "Following **Cam [c2]** here") || len(b.stops) != 1 || b.follows["here"].Webcam != "c2" {
+				t.Errorf("got %q and %+v for another follow", got, b.follows)
+			}
+			d.wants(t, "following another", "here: |Cam [c2]")
+			publish(5, "clear")
+			time.Sleep(40 * time.Minute)
+			d.wants(t, "with a new image of the webcam followed before")
+
+			if got := b.setFollow(t.Context(), s, here, nil, 0); got != "No webcam is followed in this channel anymore." || len(b.follows)+len(b.stops) != 0 {
+				t.Errorf("got %q and %v for a follow stopped", got, b.follows)
+			}
+			if data, _ := os.ReadFile(followsFile); string(data) != "{}" {
+				t.Errorf("got %s saved, want no follow", data)
+			}
+		},
+		"digest": func(t *testing.T) {
+			b, d, _ := start(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b.digests = map[string]digest{
+				"server": {Channel: "digest", Hour: 1}, "refused": {Channel: "nope", Hour: 1},
+				"later": {Channel: "later", Hour: 3}, "done": {Channel: "done", Hour: 1, Day: "2000-01-01"},
+			}
+			go b.postDigests(ctx, d.session())
+
+			time.Sleep(59*time.Minute + 30*time.Second)
+			d.wants(t, "before the hour")
+			time.Sleep(time.Minute)
+			d.wants(t, "at the hour", "digest: |Volcano digest|Seen from Cam [c1]")
+			b.mu.Lock()
+			if b.digests["server"].Day != "2000-01-01" || b.digests["refused"].Day != "2000-01-01" || b.digests["later"].Day != "" {
+				t.Errorf("got %+v, want the day of the digests posted", b.digests)
+			}
+			var saved map[string]digest
+			if data, _ := os.ReadFile(digestsFile); json.Unmarshal(data, &saved) != nil || !maps.Equal(saved, b.digests) {
+				t.Errorf("got %v saved, want %v", saved, b.digests)
+			}
+			b.mu.Unlock()
+			time.Sleep(time.Hour)
+			d.wants(t, "later in the hour, and in the next")
+			time.Sleep(time.Hour)
+			d.wants(t, "at another hour", "later: |Volcano digest")
+			time.Sleep(22 * time.Hour)
+			d.wants(t, "the next day", "digest: |Volcano digest", "done: |Volcano digest")
+		},
+		"alerts": func(t *testing.T) {
+			b, d, snap := start(t)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			b.alertChannels = map[string]string{"server": "alerts", "other": "nope"}
+			var down atomic.Bool
+			up := httpClient.Transport
+			httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if down.Load() {
+					return nil, errors.New("usgs is down")
+				}
+				return up.RoundTrip(r)
+			})
+			// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
+			b.current.Store(&snapshot{infos: snap.infos, volcanoes: []volcano{
+				{VNum: "3", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, snap.volcanoes[1], {VNum: "4", AlertLevel: "WATCH", ColorCode: "RED"},
+			}})
+			go b.watch(ctx, d.session())
+
+			time.Sleep(4 * time.Minute)
+			d.wants(t, "before a reload")
+			if len(b.current.Load().volcanoes) != 3 {
+				t.Error("reloaded before 5 minutes")
+			}
+			time.Sleep(2 * time.Minute)
+			// The clearest webcam of Charlie is c1.
+			d.wants(t, "after a reload",
+				`alerts: |Charlie is now WATCH / ORANGE|http://n/3|It was ADVISORY / YELLOW.|http://ashcam/c1.jpg`, `alerts: |Delta is now WARNING / RED|It was WATCH / RED.`)
+			if len(b.current.Load().volcanoes) != 5 {
+				t.Error("the reload was not kept")
+			}
+			time.Sleep(10 * time.Minute)
+			d.wants(t, "after reloads without a change")
+
+			// A reload that fails keeps what the bot knows.
+			down.Store(true)
+			b.current.Store(&snapshot{})
+			time.Sleep(5 * time.Minute)
+			d.wants(t, "after a reload that failed")
+			if len(b.current.Load().volcanoes) != 0 {
+				t.Error("a failed reload replaced the volcanoes")
+			}
+		},
+	}
+	for name, loop := range loops {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, loop) })
 	}
 }

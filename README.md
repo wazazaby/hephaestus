@@ -40,7 +40,7 @@ These need the Manage Server permission:
 
 ## Images
 
-A night image is black and a foggy one shows nothing, so the bot measures the brightness and detail of an image and shows the clearest one a webcam took in the last 24 hours. `/activity` shows its images as they are. `/follow` skips black images.
+A night image is black and a foggy one shows nothing, so the bot measures the brightness and detail of an image and shows the clearest one a webcam took in the last 24 hours. When a volcano has several webcams, the one with the clearest image is used, among its first four. `/month` uses the webcam with the longest archive. `/activity` shows its images as they are. `/follow` skips black images.
 
 ## Running
 

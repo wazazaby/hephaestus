@@ -342,7 +342,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	case data.Name == "tallest":
 		return reply{embeds: []*discordgo.MessageEmbed{tallestEmbed(snap)}}, nil
 	case data.Name == "eruptions":
-		embeds := eruptionEmbeds(snap, snap.notices)
+		embeds := eruptionEmbeds(b.sharpen(ctx, snap, snap.erupting()...), snap.notices)
 		if len(embeds) == 0 {
 			return reply{content: "No volcano is at ORANGE or RED right now, `/status` lists the ones above normal."}, nil
 		}
@@ -409,7 +409,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 	color, _ := colorOf(v.ColorCode)
 	cams := snap.webcams[v.VNum]
-	if slices.Contains([]string{"volcano", "random", "webcam", "webcams"}, data.Name) {
+	if slices.Contains([]string{"volcano", "random", "webcam", "webcams", "compare", "timelapse", "follow"}, data.Name) {
 		cams = b.clearest(ctx, cams)
 	}
 
@@ -494,7 +494,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
 	answer, shown := watched[0], snap.webcams[watched[0].VNum][0].NewestImage
 	for _, v := range watched[:4] {
-		if img, detail := b.daylight(ctx, snap.webcams[v.VNum][0]); detail > 0 {
+		if img, detail := b.daylight(ctx, b.clearest(ctx, snap.webcams[v.VNum])[0]); detail > 0 {
 			answer, shown = v, img
 			break
 		}
@@ -615,6 +615,18 @@ func (b *bot) clearest(ctx context.Context, cams []ashcam.Webcam) []ashcam.Webca
 	sorted := slices.Clone(cams)
 	slices.SortStableFunc(sorted[:len(shown)], func(a, b ashcam.Webcam) int { return cmp.Compare(detail[b.Code], detail[a.Code]) })
 	return sorted
+}
+
+// sharpen returns the snapshot with the clearest webcam of these volcanoes first.
+func (b *bot) sharpen(ctx context.Context, snap *snapshot, volcanoes ...volcano) *snapshot {
+	sharp := *snap
+	sharp.webcams = maps.Clone(snap.webcams)
+	for _, v := range volcanoes {
+		if cams := snap.webcams[v.VNum]; len(cams) > 1 {
+			sharp.webcams[v.VNum] = b.clearest(ctx, cams)
+		}
+	}
+	return &sharp
 }
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
@@ -751,9 +763,7 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 	if o, ok := option(data, "channel"); ok {
 		d.Channel = o.ChannelValue(nil).ID
 		// Posting one right away proves the bot can write there.
-		embed := digestEmbed(snap, snap.notices)
-		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
-		if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
+		if _, err := s.ChannelMessageSendEmbed(d.Channel, b.digest(ctx, snap), discordgo.WithContext(ctx)); err != nil {
 			return "I can't post in <#" + d.Channel + ">, give me access to it first."
 		}
 		subscribed = true
@@ -769,6 +779,16 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 	}
 	b.save(digestsFile, b.digests)
 	return content
+}
+
+// digest sums the day up, with the clearest view of the most active volcano.
+func (b *bot) digest(ctx context.Context, snap *snapshot) *discordgo.MessageEmbed {
+	if watched := snap.withWebcams(); len(watched) > 0 {
+		snap = b.sharpen(ctx, snap, slices.MaxFunc(watched, byRank))
+	}
+	embed := digestEmbed(snap, snap.notices)
+	b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
+	return embed
 }
 
 // postDigests posts the daily summary of each server at its hour.
@@ -790,9 +810,7 @@ func (b *bot) postDigests(ctx context.Context, s *discordgo.Session) {
 			continue
 		}
 
-		snap := b.current.Load()
-		embed := digestEmbed(snap, snap.notices)
-		b.brighten(ctx, snap, []*discordgo.MessageEmbed{embed})
+		embed := b.digest(ctx, b.current.Load())
 		for guild, d := range due {
 			if _, err := s.ChannelMessageSendEmbed(d.Channel, embed, discordgo.WithContext(ctx)); err != nil {
 				b.logger.Error("unable to post digest", zap.String("channel", d.Channel), zap.Error(err))
@@ -944,7 +962,9 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 			b.logger.Error("unable to refresh volcanoes", zap.Error(err))
 			continue
 		}
-		embeds := alertEmbeds(b.current.Swap(snap), snap)
+		old := b.current.Swap(snap)
+		moved := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return slices.Contains(old.volcanoes, v) })
+		embeds := alertEmbeds(old, b.sharpen(ctx, snap, moved...))
 		b.brighten(ctx, snap, embeds)
 
 		b.mu.Lock()
