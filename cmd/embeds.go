@@ -198,7 +198,7 @@ func tallestEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	var lines []string
 	for i, info := range infos[:min(len(infos), 10)] {
 		// Some of the URLs HANS gives have a space, which ends a link.
-		lines = append(lines, fmt.Sprintf("**%d. [%s](%s)**, %.0f m, %s", i+1, info.Name, strings.ReplaceAll(info.URL, " ", "%20"), info.Elevation, info.Region))
+		lines = append(lines, fmt.Sprintf("**%d. [%s](%s)**, %.0f m, %s", i+1, info.Name, info.URL, info.Elevation, info.Region))
 	}
 	return &discordgo.MessageEmbed{
 		Title:       "The tallest US volcanoes",

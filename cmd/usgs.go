@@ -224,6 +224,8 @@ func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, e
 	slices.SortFunc(notices, func(a, b vona) int { return cmp.Compare(b.SentUnix, a.SentUnix) })
 	infos := make(map[string]volcanoInfo, len(us))
 	for _, info := range us {
+		// Discord refuses the links with a space, which 20 of them have.
+		info.URL = strings.ReplaceAll(info.URL, " ", "%20")
 		infos[info.VNum] = info
 	}
 	if old != nil {

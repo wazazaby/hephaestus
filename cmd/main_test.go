@@ -227,6 +227,10 @@ func TestCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Discord refuses a link with a space.
+	if got := snap.infos["4"].URL; got != "http://v/delta%204" {
+		t.Errorf("got %q as the link of Delta", got)
+	}
 	if _, err := getJSON[[]vona](ctx, "http://usgs/missing"); err == nil {
 		t.Error("got no error for a 404")
 	}
