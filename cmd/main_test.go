@@ -685,6 +685,13 @@ func TestCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The map of a region is only asked for once.
+	if _, _, err := volcanoMap(ctx, down, snap, "Hawaii"); err != nil {
+		t.Errorf("got %v for a map already drawn with USGS down", err)
+	}
+	if _, _, err := volcanoMap(ctx, down, snap, "The West"); err == nil {
+		t.Error("got a map never drawn with USGS down")
+	}
 	decoded, _ := jpeg.Decode(drawn)
 	// The dot of Delta, the box of its number, the dot of Zulu, and nothing.
 	for at, want := range map[image.Point][3]int{{1, 1}: {231, 76, 60}, {22, 7}: {255, 255, 255}, {500, 1}: {46, 204, 113}, {300, 300}: {}} {

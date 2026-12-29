@@ -233,6 +233,9 @@ var regions = map[string][4]float64{
 	"Hawaii":   {-158.5, 18.3, -154.3, 21.5},
 }
 
+// basemaps keeps the map of each region, which never changes.
+var basemaps sync.Map
+
 // volcanoMap draws the monitored volcanoes of a region on a USGS map, colored
 // by alert level. Those above normal get a number, and a line in the legend
 // it returns.
@@ -248,18 +251,22 @@ func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, regi
 	scale := 1000 / max(east-west, north-south)
 	width, height := int((east-west)*scale), int((north-south)*scale)
 
-	// Download fetches any image, with the retries the USGS services need.
-	data, err := client.Download(ctx, fmt.Sprintf(
-		"https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/export?bbox=%f,%f,%f,%f&bboxSR=3857&imageSR=3857&size=%d,%d&format=png&f=image",
-		west, south, east, north, width, height,
-	))
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to get map, err: %w", err)
+	cached, ok := basemaps.Load(region)
+	if !ok {
+		// Download fetches any image, with the retries the USGS services need.
+		data, err := client.Download(ctx, fmt.Sprintf(
+			"https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/export?bbox=%f,%f,%f,%f&bboxSR=3857&imageSR=3857&size=%d,%d&format=png&f=image",
+			west, south, east, north, width, height,
+		))
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to get map, err: %w", err)
+		}
+		if cached, err = png.Decode(bytes.NewReader(data)); err != nil {
+			return nil, nil, fmt.Errorf("unable to decode map, err: %w", err)
+		}
+		basemaps.Store(region, cached)
 	}
-	base, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to decode map, err: %w", err)
-	}
+	base := cached.(image.Image)
 	canvas := image.NewRGBA(base.Bounds())
 	draw.Draw(canvas, canvas.Rect, base, base.Bounds().Min, draw.Src)
 
