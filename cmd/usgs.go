@@ -246,6 +246,12 @@ func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, e
 		}
 		return 0
 	}
+	for i, w := range catalog {
+		// Discord refuses a message with a link that isn't one, and USGS has some.
+		if !strings.HasPrefix(w.ExternalURL, "http") {
+			catalog[i].ExternalURL = ""
+		}
+	}
 	webcams := make(map[string][]ashcam.Webcam)
 	for _, v := range ashcam.Volcanoes(catalog) {
 		fresh := slices.DeleteFunc(v.Webcams, func(w ashcam.Webcam) bool { return time.Since(w.NewestImage.Time) >= 24*time.Hour })

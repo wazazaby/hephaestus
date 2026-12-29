@@ -125,7 +125,7 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		// Charlie has three fresh webcams, Bravo a stale one that knows its sun.
 		"/webcamApi/webcams": `{"webcams":[` + strings.Join([]string{
 			webcam("c1", "3", hour, 9*day+12*hour, "N", ""),
-			webcam("c2", "3", 600, 2*day, "Y", ""),
+			webcam("c2", "3", 600, 2*day, "Y", `,"externalUrl":"test"`),
 			webcam("c3", "3", 1800, 2*day, "N", `,"clearImageUrl":"http://ashcam/clear.jpg","latitude":61,"longitude":-152`),
 			webcam("b1", "2", 2*day, 9*day, "N", fmt.Sprintf(`,"currentImageUrl":"http://ashcam/now.jpg","latitude":19.5,"longitude":-155.3,
 				"suninfo":{"time_in_unixtime":%d,"civil_twilight_sunrise_unixtime":%d,"civil_twilight_sunset_unixtime":%d}`, unix, unix-3*hour, unix+7*hour)),
@@ -226,6 +226,10 @@ func TestCommands(t *testing.T) {
 	snap, err := load(ctx, b.client, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Discord refuses a link that isn't one, and the whole message with it.
+	if w, _ := find(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "c2" }); w.ExternalURL != "" {
+		t.Errorf("got %q as the link of c2, want none", w.ExternalURL)
 	}
 	// Discord refuses a link with a space.
 	if got := snap.infos["4"].URL; got != "http://v/delta%204" {
