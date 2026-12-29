@@ -660,6 +660,20 @@ func TestCommands(t *testing.T) {
 	if _, err := monthlapse(ctx, nil, monthly); err != nil {
 		t.Errorf("got %v for 25 days of frames", err)
 	}
+	// Only the days without a frame are asked for: five of the ten here.
+	for i := range 5 {
+		keepDay("partial", noon.Add(-time.Duration(i)*24*time.Hour), jpg.Bytes(), 0)
+	}
+	usgsUp, listed := httpClient.Transport, atomic.Int32{}
+	httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		listed.Add(1)
+		return usgsUp.RoundTrip(r)
+	})
+	monthlapse(ctx, b.client, ashcam.Webcam{Code: "partial", FirstImage: time.Now().Add(-9*24*time.Hour - time.Hour)})
+	httpClient.Transport = usgsUp
+	if got := listed.Load(); got != 5 {
+		t.Errorf("asked USGS %d times for a webcam with 5 of its 10 days kept, want 5", got)
+	}
 	if _, err := monthlapse(ctx, down, ashcam.Webcam{Code: "empty"}); err == nil {
 		t.Error("got a month of a webcam without an image")
 	}
