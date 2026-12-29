@@ -29,14 +29,19 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// kept lists the frames of the last day of a webcam, oldest first, and removes
-// the older ones.
-func kept(code string) []string {
-	names, _ := filepath.Glob(filepath.Join(framesDir, code, "*.jpg"))
+// taken tells when the image of a frame was taken, which its file is named after.
+func taken(name string) time.Time {
+	unix, _ := strconv.ParseInt(strings.TrimSuffix(filepath.Base(name), ".jpg"), 10, 64)
+	return time.Unix(unix, 0)
+}
+
+// kept lists the frames of a webcam in a folder, oldest first, and removes the
+// ones older than age.
+func kept(dir, code string, age time.Duration) []string {
+	names, _ := filepath.Glob(filepath.Join(dir, code, "*.jpg"))
 	slices.Sort(names)
 	return slices.DeleteFunc(names, func(name string) bool {
-		unix, _ := strconv.ParseInt(strings.TrimSuffix(filepath.Base(name), ".jpg"), 10, 64)
-		if time.Since(time.Unix(unix, 0)) <= 24*time.Hour {
+		if time.Since(taken(name)) <= age {
 			return false
 		}
 		os.Remove(name)
@@ -44,12 +49,34 @@ func kept(code string) []string {
 	})
 }
 
+// month is how long [daysDir] keeps a frame.
+const month = 30 * 24 * time.Hour
+
+// keepDay keeps a frame as the one of its day, for [monthlapse], unless the
+// one it has shows as much: the first clear frame of a day stays.
+func keepDay(code string, at time.Time, frame []byte, shows float64) error {
+	day := func(t time.Time) int64 { return t.Unix() / (24 * 60 * 60) }
+	for _, name := range kept(daysDir, code, month) {
+		if day(taken(name)) != day(at) {
+			continue
+		}
+		data, _ := os.ReadFile(name)
+		if old, err := jpeg.Decode(bytes.NewReader(data)); err == nil && clarity.Detail(old) >= min(shows, clarity.Clear) {
+			return nil
+		}
+		os.Remove(name)
+	}
+	dir := filepath.Join(daysDir, code)
+	os.MkdirAll(dir, 0o755)
+	return os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.jpg", at.Unix())), frame, 0o600)
+}
+
 // clearest returns the kept frame of a webcam that shows the most, the newest
 // of the clear ones when there are, and its [clarity.Detail].
 func clearest(code string) (image.Image, float64) {
 	var best image.Image
 	var shows float64
-	for _, name := range slices.Backward(kept(code)) {
+	for _, name := range slices.Backward(kept(framesDir, code, 24*time.Hour)) {
 		data, _ := os.ReadFile(name)
 		picture, err := jpeg.Decode(bytes.NewReader(data))
 		if err != nil {
@@ -68,7 +95,7 @@ func clearest(code string) (image.Image, float64) {
 // timelapse animates the last 24 hours of a webcam: from the frames [bot.rate]
 // kept when it has six of them, from USGS otherwise.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
-	if names := kept(w.Code); len(names) >= 6 {
+	if names := kept(framesDir, w.Code, 24*time.Hour); len(names) >= 6 {
 		pictures := make([][]byte, len(names))
 		for i, name := range names {
 			pictures[i], _ = os.ReadFile(name)
@@ -98,60 +125,64 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	return animate(fetch(ctx, client, images), 25)
 }
 
-// monthlapses keeps the GIFs of [monthlapse] for a day, they take sixty
-// requests to build.
-var monthlapses sync.Map
+// backfilled tells when [monthlapse] last asked USGS for the days of a webcam.
+var backfilled sync.Map
 
-type cachedGIF struct {
-	at   time.Time
-	data []byte
-}
-
-// monthlapse builds a GIF of the last 30 days of a webcam, one image a day
-// taken around the middle of it. USGS keeps its images about that long.
+// monthlapse builds a GIF of the last 30 days of a webcam, one image a day.
+// They are the frames [bot.rate] keeps, and for the days it was not there one
+// image taken around the middle of the day, which USGS is asked for once a day
+// at most: it keeps its images about that long, and takes sixty requests.
 func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
-	if cached, ok := monthlapses.Load(w.Code); ok && time.Since(cached.(cachedGIF).at) < 24*time.Hour {
-		return bytes.NewBuffer(cached.(cachedGIF).data), nil
-	}
-
-	midday := w.Sun.Sunrise.Add(w.Sun.Daylight() / 2)
-	if w.Sun.Sunrise.IsZero() {
-		midday = time.Now()
-	}
-	for midday.After(time.Now()) {
-		midday = midday.Add(-24 * time.Hour)
-	}
-
 	const days = 30
-	picked := make([]ashcam.Image, days)
-	var g errgroup.Group
-	g.SetLimit(8)
-	for i := range days {
-		at := midday.AddDate(0, 0, i+1-days)
-		// An empty range still takes the API two seconds to answer.
-		if at.Before(w.FirstImage) {
-			continue
+	names := kept(daysDir, w.Code, month)
+	if at, ok := backfilled.Load(w.Code); len(names) < days-5 && (!ok || time.Since(at.(time.Time)) >= 24*time.Hour) {
+		midday := w.Sun.Sunrise.Add(w.Sun.Daylight() / 2)
+		if w.Sun.Sunrise.IsZero() {
+			midday = time.Now()
 		}
-		g.Go(func() error {
-			images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: at.Add(-3 * time.Hour), Until: at.Add(time.Hour), Limit: 1})
-			if err == nil && len(images) > 0 {
-				picked[i] = images[0]
+		for midday.After(time.Now()) {
+			midday = midday.Add(-24 * time.Hour)
+		}
+		have := map[int64]bool{}
+		for _, name := range names {
+			have[taken(name).Unix()/(24*60*60)] = true
+		}
+		picked := make([]ashcam.Image, days)
+		var g errgroup.Group
+		g.SetLimit(8)
+		for i := range days {
+			at := midday.AddDate(0, 0, i+1-days)
+			// An empty range still takes the API two seconds to answer.
+			if at.Before(w.FirstImage) || have[at.Unix()/(24*60*60)] {
+				continue
 			}
-			return nil
-		})
+			g.Go(func() error {
+				images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: at.Add(-3 * time.Hour), Until: at.Add(time.Hour), Limit: 1})
+				if err == nil && len(images) > 0 {
+					picked[i] = images[0]
+				}
+				return nil
+			})
+		}
+		g.Wait()
+		picked = slices.DeleteFunc(picked, func(i ashcam.Image) bool { return i.URL == "" })
+		for i, picture := range fetch(ctx, client, picked) {
+			if len(picture) > 0 {
+				keepDay(w.Code, picked[i].Time, picture, 0)
+			}
+		}
+		backfilled.Store(w.Code, time.Now())
+		names = kept(daysDir, w.Code, month)
 	}
-	g.Wait()
-	picked = slices.DeleteFunc(picked, func(i ashcam.Image) bool { return i.URL == "" })
-	if len(picked) < 2 {
+	if len(names) < 2 {
 		return nil, fmt.Errorf("unable to find a month of images of %s", w.Code)
 	}
 
-	animation, err := animate(fetch(ctx, client, picked), 30)
-	if err != nil {
-		return nil, err
+	pictures := make([][]byte, len(names))
+	for i, name := range names {
+		pictures[i], _ = os.ReadFile(name)
 	}
-	monthlapses.Store(w.Code, cachedGIF{at: time.Now(), data: bytes.Clone(animation.Bytes())})
-	return animation, nil
+	return animate(pictures, 30)
 }
 
 // fetch downloads images, eight at a time. One that fails is left empty.

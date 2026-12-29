@@ -134,7 +134,9 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		}, ",") + `]}`,
 		"/imageApi/webcam/c3/":  `{"images":[` + strings.Join(images, ",") + `]}`,
 		"/imageApi/webcam/quiz": `{"images":[]}`,
-		"/imageApi/webcam/c1/":  `{"images":[` + images[1] + `]}`,
+		// One image an hour before the end of what is asked for, which is the
+		// middle of the day /month asks for: each day has its own.
+		"/imageApi/webcam/c1/": `{"images":[{"imageUrl":"http://ashcam/day.jpg","imageTimestamp":MIDDAY,"isNighttimeInd":"N"}]}`,
 		"/imageApi/interesting/30": fmt.Sprintf(`{"images":[{"webcamCode":"c1","imageUrl":"http://ashcam/older.jpg","imageTimestamp":%d},
 			{"webcamCode":"gone","imageUrl":"http://ashcam/newer.jpg","imageTimestamp":%d}]}`, unix-2*day, unix-day),
 	}
@@ -148,6 +150,10 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		res := &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Header: http.Header{}, Request: r}
 		for part, body := range bodies {
 			if strings.Contains(r.URL.Path, part) {
+				if parts := strings.Split(r.URL.Path, "/"); len(parts) > 5 {
+					until, _ := strconv.ParseInt(parts[5], 10, 64)
+					body = strings.ReplaceAll(body, "MIDDAY", fmt.Sprint(until-hour))
+				}
 				res.StatusCode, res.Body = http.StatusOK, io.NopCloser(strings.NewReader(body))
 			}
 		}
@@ -206,8 +212,10 @@ func check(t *testing.T, name string, r reply, want ...string) {
 var notices = hans.NewClient(hans.WithBaseURL("http://usgs"), hans.WithHTTPClient(httpClient))
 
 func TestCommands(t *testing.T) {
-	// The bot saves its files where it runs.
+	// The bot saves its files where it runs, and remembers what it asked USGS.
 	t.Chdir(t.TempDir())
+	backfilled.Clear()
+	basemaps.Clear()
 	ctx, unix := t.Context(), time.Now().Unix()
 	b := &bot{
 		logger:        zap.NewNop(),
@@ -249,6 +257,13 @@ func TestCommands(t *testing.T) {
 	b.rate(ctx, snap)
 	sorted := b.sorted(snap)
 
+	// c1 is ten days old. /month asks USGS for the days it has no frame of,
+	// which leaves out the day of its image of an hour ago: that frame is of
+	// another size here, and is skipped.
+	monthFrames := 9
+	if (unix-hour)/day != unix/day {
+		monthFrames = 10
+	}
 	// A command is written as it is typed: its name, then the volcano or the
 	// options it takes.
 	tests := map[string][]string{
@@ -270,7 +285,7 @@ func TestCommands(t *testing.T) {
 		"compare 3":      {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
 		"compare 2":      {"I have nothing to show for Bravo here"},
 		"timelapse 3":    {"Cam [c1]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 1 frames of (400,300)"},
-		"month 3":        {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
+		"month 3":        {"Cam [c1]", "The last 30 days, one image a day.", fmt.Sprintf("month.gif, %d frames of (400,300)", monthFrames)},
 		"notice 3":       {"Charlie\nhttps://volcanoes.usgs.gov/hans-public/notice/weekly\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
 		"notice 5":       {"I have nothing to show for Alpha here"},
 		"history 5":      {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN.", "\nnull"},
@@ -573,6 +588,80 @@ func TestCommands(t *testing.T) {
 	}
 	if names, _ := filepath.Glob(filepath.Join(framesDir, "c1", "*")); len(names) != 13 {
 		t.Errorf("got %d frames left, want the 13 of the last day", len(names))
+	}
+
+	// One frame a day is kept for a month: the first clear one of the day
+	// stays, anything less gives way to what shows more.
+	lit, _ := b.client.Download(ctx, "http://ashcam/clear.jpg")
+	foggy, _ := b.client.Download(ctx, "http://ashcam/foggy.jpg")
+	days := func(code string) (sizes []int) {
+		names, _ := filepath.Glob(filepath.Join(daysDir, code, "*"))
+		for _, name := range names {
+			data, _ := os.ReadFile(name)
+			sizes = append(sizes, len(data))
+		}
+		return sizes
+	}
+	if names, _ := filepath.Glob(filepath.Join(daysDir, "c1", "*")); len(names) == 0 {
+		t.Error("got no frame of the day for c1, which was rated")
+	}
+	noon := time.Unix(unix/day*day+12*hour, 0)
+	for step, test := range []struct {
+		at    time.Time
+		frame []byte
+		shows float64
+		want  []int
+	}{
+		{noon, []byte("broken"), 0, []int{6}},
+		{noon.Add(time.Minute), foggy, 3, []int{len(foggy)}},
+		{noon.Add(2 * time.Minute), foggy[:len(foggy)-1], 3, []int{len(foggy)}},
+		{noon.Add(3 * time.Minute), lit, 40, []int{len(lit)}},
+		{noon.Add(4 * time.Minute), lit[:len(lit)-1], 50, []int{len(lit)}},
+		{noon.Add(-12 * time.Hour), foggy, 3, []int{len(lit)}},
+		{noon.Add(-12*time.Hour - time.Second), foggy, 3, []int{len(foggy), len(lit)}},
+		{noon.Add(12*time.Hour - time.Second), foggy, 3, []int{len(foggy), len(lit)}},
+		{noon.Add(-29 * 24 * time.Hour), lit, 40, []int{len(lit), len(foggy), len(lit)}},
+		// One older than a month is removed the next time.
+		{noon.Add(-31 * 24 * time.Hour), lit[:len(lit)-1], 40, []int{len(lit) - 1, len(lit), len(foggy), len(lit)}},
+		{noon.Add(24 * time.Hour), foggy, 3, []int{len(lit), len(foggy), len(lit), len(foggy)}},
+	} {
+		if err := keepDay("daily", test.at, test.frame, test.shows); err != nil || !slices.Equal(days("daily"), test.want) {
+			t.Errorf("step %d: got frames of %v bytes, error %v, want %v", step, days("daily"), err, test.want)
+		}
+	}
+	// /month is built from them once most of the month is there, and USGS is
+	// asked for the missing days once a day at most.
+	for i := range 23 {
+		keepDay("monthly", noon.Add(-time.Duration(i)*24*time.Hour), jpg.Bytes(), 0)
+	}
+	monthly := ashcam.Webcam{Code: "monthly", FirstImage: time.Now().Add(-40 * 24 * time.Hour)}
+	if _, err := monthlapse(ctx, down, monthly); err != nil {
+		t.Errorf("got %v for a month with frames and USGS down", err)
+	}
+	if at, ok := backfilled.Load("monthly"); !ok || time.Since(at.(time.Time)) > time.Minute {
+		t.Error("got no trace of USGS asked for the missing days")
+	}
+	if animation, err := monthlapse(ctx, nil, monthly); err != nil {
+		t.Errorf("got %v for a month that was just asked for", err)
+	} else {
+		check(t, "month from the frames", reply{files: []*discordgo.File{{Name: "month.gif", Reader: animation}}}, "month.gif, 23 frames of (80,60)")
+	}
+	backfilled.Store("monthly", time.Now().Add(-25*time.Hour))
+	if _, err := monthlapse(ctx, down, monthly); err != nil {
+		t.Errorf("got %v a day later with USGS down", err)
+	}
+	if at, _ := backfilled.Load("monthly"); time.Since(at.(time.Time)) > time.Minute {
+		t.Error("got USGS not asked again a day later")
+	}
+	for i := range 2 {
+		keepDay("monthly", noon.Add(-time.Duration(23+i)*24*time.Hour), jpg.Bytes(), 0)
+	}
+	backfilled.Delete("monthly")
+	if _, err := monthlapse(ctx, nil, monthly); err != nil {
+		t.Errorf("got %v for 25 days of frames", err)
+	}
+	if _, err := monthlapse(ctx, down, ashcam.Webcam{Code: "empty"}); err == nil {
+		t.Error("got a month of a webcam without an image")
 	}
 
 	// What ended a context comes back in the error.

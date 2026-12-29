@@ -154,8 +154,10 @@ const (
 	digestsFile = "digests.json"
 	scoresFile  = "scores.json"
 	sightsFile  = "sights.json"
-	// framesDir holds the frames of the timelapses, as <webcam>/<unix time>.jpg.
+	// framesDir holds the frames of the last day, as <webcam>/<unix time>.jpg,
+	// and daysDir one frame a day for a month.
 	framesDir = "frames"
+	daysDir   = "days"
 )
 
 // digest is the daily summary of a server.
@@ -646,11 +648,14 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 					if err == nil {
 						err = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.jpg", w.NewestImage.Time.Unix())), frame, 0o600)
 					}
+					if err == nil {
+						err = keepDay(w.Code, w.NewestImage.Time, frame, shows)
+					}
 					if err != nil {
 						b.logger.Warn("unable to keep frame", zap.String("webcam", w.Code), zap.Error(err))
 					} else {
 						seen.Framed = w.NewestImage.Time
-						kept(w.Code)
+						kept(framesDir, w.Code, 24*time.Hour)
 					}
 				}
 				b.mu.Lock()

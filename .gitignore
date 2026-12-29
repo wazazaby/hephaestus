@@ -6,4 +6,5 @@ digests.json
 scores.json
 sights.json
 /frames/
+/days/
 *.json.tmp
