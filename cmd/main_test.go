@@ -14,8 +14,6 @@ import (
 	"image/png"
 	"io"
 	"maps"
-	"math"
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,6 +29,8 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/wazazaby/ashcam-go"
+	"github.com/wazazaby/ashcam-go/clarity"
+	"github.com/wazazaby/hans-go"
 	"go.uber.org/zap"
 )
 
@@ -41,8 +41,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // usgs stands in for HANS, Ashcam and the map service: it answers from bodies
-// keyed by a part of the URL, and like the real ones fails now and then, here
-// on the first request to each URL.
+// keyed by a part of the URL.
 func usgs(t *testing.T, unix int64) *ashcam.Client {
 	marshal := func(v any) string {
 		b, _ := json.Marshal(v)
@@ -79,7 +78,7 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		return encoded.String()
 	}
 
-	lit, foggy, bright, dim := gray(minBrightness+3, 40), gray(minBrightness+3, 3), gray(minBrightness+3, 0), gray(minBrightness-50, 60)
+	lit, foggy, bright, dim := gray(clarity.MinBrightness+3, 40), gray(clarity.MinBrightness+3, 3), gray(clarity.MinBrightness+3, 0), gray(clarity.MinBrightness-50, 60)
 	// Newest first: too close to the newest image, dim, bright, foggy, bright, clear, and never looked at.
 	var past []string
 	for i, name := range []string{"clear", "dim", "bright", "foggy", "bright", "clear", "clear"} {
@@ -94,31 +93,31 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		"/imageApi/webcam/c2/": `{"images":[` + strings.Join(past, ",") + `]}`,
 		"/day.jpg":             picture.String(),
 		"/MapServer/export":    basemap.String(),
-		"/getMonitoredVolcanoes": marshal([]volcano{
+		"/getMonitoredVolcanoes": marshal([]hans.Volcano{
 			{Name: "Zulu", VNum: "1", AlertLevel: "NORMAL", ColorCode: "GREEN"},
-			{Name: "Bravo", VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW", NoticeURL: "http://n/2", SentUnix: unix - 2*hour},
-			{Name: "Charlie", VNum: "3", AlertLevel: "WATCH", ColorCode: "ORANGE", NoticeURL: "http://n/3", Observatory: "AVO", SentUnix: unix - 3*day},
-			{Name: "Delta", VNum: "4", AlertLevel: "WARNING", ColorCode: "RED", NoticeURL: "http://n/4", SentUnix: unix - hour},
+			{Name: "Bravo", VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW", NoticeURL: "http://n/2", Sent: hans.Time{Time: time.Unix(unix-2*hour, 0)}},
+			{Name: "Charlie", VNum: "3", AlertLevel: "WATCH", ColorCode: "ORANGE", NoticeURL: "http://n/3", Observatory: "AVO", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
+			{Name: "Delta", VNum: "4", AlertLevel: "WARNING", ColorCode: "RED", NoticeURL: "http://n/4", Sent: hans.Time{Time: time.Unix(unix-hour, 0)}},
 			{Name: "Alpha", VNum: "5", AlertLevel: "NORMAL", ColorCode: "GREEN"},
 			{Name: "A whole region"},
 		}),
 		// On the map of Hawaii, Delta is in the north west corner and Zulu in the middle of the north edge.
-		"/getUSVolcanoes": marshal([]volcanoInfo{
-			{VNum: "1", Name: "Zulu", Elevation: 100, Threat: "Low Threat", Latitude: 21.5, Longitude: -156.4, ImageURL: "http://v/zulu.jpg"},
-			{VNum: "2", Name: "Bravo", Elevation: 4000, Threat: "High Threat", Latitude: 19.4, Longitude: -155.3},
-			{VNum: "3", Name: "Charlie", Elevation: 3000, Threat: "Very High Threat", Region: "Alaska", URL: "http://v/3", Boilerplate: "Charlie is a volcano.", Latitude: 61, Longitude: -153},
-			{VNum: "4", Name: "Delta", Elevation: 5000, Threat: "Very High Threat", URL: "http://v/delta 4", Latitude: 21.5, Longitude: -158.5},
-			{VNum: "5", Name: "Alpha", Elevation: 4000, Threat: "Low Threat", Latitude: 60, Longitude: -150},
-			{VNum: "9", Name: "Unmonitored", Elevation: 6000, Threat: "Very High Threat"},
+		"/getUSVolcanoes": marshal([]hans.Info{
+			{VNum: "1", Name: "Zulu", ElevationMeters: 100, Threat: "Low Threat", Latitude: 21.5, Longitude: -156.4, ImageURL: "http://v/zulu.jpg"},
+			{VNum: "2", Name: "Bravo", ElevationMeters: 4000, Threat: "High Threat", Latitude: 19.4, Longitude: -155.3},
+			{VNum: "3", Name: "Charlie", ElevationMeters: 3000, Threat: "Very High Threat", Region: "Alaska", URL: "http://v/3", Description: "Charlie is a volcano.", Latitude: 61, Longitude: -153},
+			{VNum: "4", Name: "Delta", ElevationMeters: 5000, Threat: "Very High Threat", URL: "http://v/delta 4", Latitude: 21.5, Longitude: -158.5},
+			{VNum: "5", Name: "Alpha", ElevationMeters: 4000, Threat: "Low Threat", Latitude: 60, Longitude: -150},
+			{VNum: "9", Name: "Unmonitored", ElevationMeters: 6000, Threat: "Very High Threat"},
 		}),
-		"/getVonasWithinLastYear": marshal([]vona{
-			{VNum: "3", Name: "Charlie", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "AVO Charlie YELLOW/ADVISORY - " + strings.Repeat("é", 250), URL: "http://vona/3a", SentUnix: unix - 9*day},
-			{VNum: "3", Name: "Charlie", AlertLevel: "WATCH", ColorCode: "ORANGE", Synopsis: "AVO Charlie ORANGE/WATCH - Lava flows.", URL: "http://vona/3b", SentUnix: unix - 3*day},
-			{VNum: "2", Name: "Bravo", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "HVO Bravo YELLOW/ADVISORY - Unrest.", URL: "http://vona/2", SentUnix: unix - 2*hour},
+		"/getVonasWithinLastYear": marshal([]hans.VONA{
+			{VNum: "3", Name: "Charlie", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "AVO Charlie YELLOW/ADVISORY - " + strings.Repeat("é", 250), URL: "http://vona/3a", Sent: hans.Time{Time: time.Unix(unix-9*day, 0)}},
+			{VNum: "3", Name: "Charlie", AlertLevel: "WATCH", ColorCode: "ORANGE", Synopsis: "AVO Charlie ORANGE/WATCH - Lava flows.", URL: "http://vona/3b", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
+			{VNum: "2", Name: "Bravo", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "HVO Bravo YELLOW/ADVISORY - Unrest.", URL: "http://vona/2", Sent: hans.Time{Time: time.Unix(unix-2*hour, 0)}},
 		}),
-		"/getRecentNotices": marshal([]bulletin{
-			{Volcanoes: "Charlie", Type: "Weekly Update", Observatory: "AVO", URL: "http://b/old", SentUnix: unix - 3*day},
-			{Volcanoes: "Bravo", Type: "Daily Update", Observatory: "HVO", URL: "http://b/new", SentUnix: unix - hour},
+		"/getRecentNotices": marshal([]hans.Notice{
+			{Volcanoes: "Charlie", Type: "Weekly Update", Observatory: "AVO", URL: "http://b/old", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
+			{Volcanoes: "Bravo", Type: "Daily Update", Observatory: "HVO", URL: "http://b/new", Sent: hans.Time{Time: time.Unix(unix-hour, 0)}},
 		}),
 		"/newestForVolcano/3": `{"noticeTitle":"AVO Weekly","noticeSections":[{"vnum":"9","synopsis":"Not it","summary":"other"},
 			{"vnum":"3","synopsis":"Lava &amp; ash","summary":"<p>Line one<br>two</p><ul><li><b>bold</b>&nbsp;item</li></ul>"}]}`,
@@ -137,16 +136,9 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 			{"webcamCode":"gone","imageUrl":"http://ashcam/newer.jpg","imageTimestamp":%d}]}`, unix-2*day, unix-day),
 	}
 
-	var mu sync.Mutex
-	seen := map[string]bool{}
 	transport := httpClient.Transport
 	t.Cleanup(func() { httpClient.Transport = transport })
-	httpClient.Transport = retryTransport{roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		mu.Lock()
-		first := !seen[r.URL.String()]
-		seen[r.URL.String()] = true
-		mu.Unlock()
-
+	httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if err := context.Cause(r.Context()); err != nil {
 			return nil, err
 		}
@@ -156,11 +148,8 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 				res.StatusCode, res.Body = http.StatusOK, io.NopCloser(strings.NewReader(body))
 			}
 		}
-		if first {
-			res.StatusCode, res.Body = 522, http.NoBody
-		}
 		return res, nil
-	})}
+	})
 	return ashcam.NewClient(ashcam.WithBaseURL("http://ashcam"), ashcam.WithHTTPClient(httpClient))
 }
 
@@ -210,6 +199,9 @@ func check(t *testing.T, name string, r reply, want ...string) {
 	}
 }
 
+// HANS is asked through the transport [usgs] sets.
+var notices = hans.NewClient(hans.WithBaseURL("http://usgs"), hans.WithHTTPClient(httpClient))
+
 func TestCommands(t *testing.T) {
 	// The bot saves its files where it runs.
 	t.Chdir(t.TempDir())
@@ -217,13 +209,14 @@ func TestCommands(t *testing.T) {
 	b := &bot{
 		logger:        zap.NewNop(),
 		client:        usgs(t, unix),
+		hans:          notices,
 		alertChannels: map[string]string{"server": "alerts", "other": "nope"},
 		digests:       map[string]digest{"server": {Channel: "digest", Hour: 8}},
 		follows:       map[string]follow{"here": {Guild: "server", Name: "Cam [c3]", Minutes: 30}, "there": {Guild: "other"}},
 		sights:        map[string]sight{},
 		scores:        map[string]map[string]score{"server": {"ann": {2, 5}, "bob": {4, 4}, "cy": {2, 3}, "dan": {0, 1}}, "other": {"dee": {9, 9}}},
 	}
-	snap, err := load(ctx, b.client, nil)
+	snap, err := b.load(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,9 +227,6 @@ func TestCommands(t *testing.T) {
 	// Discord refuses a link with a space.
 	if got := snap.infos["4"].URL; got != "http://v/delta%204" {
 		t.Errorf("got %q as the link of Delta", got)
-	}
-	if _, err := getJSON[[]vona](ctx, "http://usgs/missing"); err == nil {
-		t.Error("got no error for a 404")
 	}
 	at := func(format string, ago int64) string { return fmt.Sprintf(format, unix-ago) }
 	typed := func(kind discordgo.InteractionType, command, name string) *discordgo.InteractionCreate {
@@ -369,7 +359,7 @@ func TestCommands(t *testing.T) {
 		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c1]", "http://ashcam/c1.jpg", "!vona/3")
 
 	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
-	old := &snapshot{volcanoes: []volcano{
+	old := &snapshot{volcanoes: []hans.Volcano{
 		{VNum: "3", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, {VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, {VNum: "4", AlertLevel: "WATCH", ColorCode: "RED"},
 	}}
 	check(t, "alerts", reply{embeds: alertEmbeds(old, snap)},
@@ -397,11 +387,11 @@ func TestCommands(t *testing.T) {
 	if got := urls("c2"); !slices.Equal(got, []string{"clear.jpg", "foggy.jpg", "bright.jpg", "c2.jpg"}) {
 		t.Errorf("got %v kept of c2", got)
 	}
-	if shows := b.sights["c2"].Best; shows[0].Detail < clear || shows[1].Detail <= 1 || shows[1].Detail >= clear || shows[2].Detail != 1 || shows[3].Detail != 0 {
+	if shows := b.sights["c2"].Best; shows[0].Detail < clarity.Clear || shows[1].Detail <= 1 || shows[1].Detail >= clarity.Clear || shows[2].Detail != 1 || shows[3].Detail != 0 {
 		t.Errorf("got %+v as what the images of c2 show", shows)
 	}
-	if shows := b.sights["c1"].Best; len(shows) != 1 || shows[0].Detail != clear {
-		t.Errorf("got %+v as what c1 shows, want clear and no more", shows)
+	if shows := b.sights["c1"].Best; len(shows) != 1 || shows[0].Detail != clarity.Clear {
+		t.Errorf("got %+v as what c1 shows, want clarity.Clear and no more", shows)
 	}
 	c1, c2 := snap.webcams["3"][1], snap.webcams["3"][2]
 	if img, shows := b.daylight(snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || shows != 0 {
@@ -483,36 +473,6 @@ func TestCommands(t *testing.T) {
 			t.Errorf("got a frame kept %v, %v after the last one", got, ago)
 		}
 	}
-	// A dark image is all noise, which is not detail: shapes are.
-	for name, want := range map[string]bool{"noise": false, "shapes": true} {
-		noisy := image.NewGray(image.Rect(5, 5, 1505, 1005))
-		for i := range noisy.Pix {
-			noisy.Pix[i] = uint8(100 + rand.IntN(60))
-			if name == "shapes" && i%noisy.Stride/50%2 == 0 {
-				noisy.Pix[i] = 250
-			}
-		}
-		var encoded bytes.Buffer
-		jpeg.Encode(&encoded, noisy.SubImage(noisy.Rect), nil)
-		decoded, _ := jpeg.Decode(&encoded)
-		for _, picture := range []image.Image{noisy, decoded} {
-			if shows := detail(picture); shows <= 1 || shows >= clear != want {
-				t.Errorf("got %v for %s in a %T, want clear %v", shows, name, picture, want)
-			}
-		}
-	}
-	// A picture is rated as its thumbnail: 300 pixels are averaged two by two,
-	// here into a quarter 100 darker, whose two edges are each 75 long.
-	quarter := image.NewGray(image.Rect(0, 0, 300, 300))
-	for i := range quarter.Pix {
-		quarter.Pix[i] = 200
-		if i%300 < 150 && i/300 < 150 {
-			quarter.Pix[i] = 100
-		}
-	}
-	if shows, want := detail(quarter), 1+2*75*100/(149.*149); math.Abs(shows-want) > 0.001 {
-		t.Errorf("got %v for a darker quarter, want %v", shows, want)
-	}
 	// The best image of the last day gives way as it gets older than a day.
 	seen := sight{Best: []rated{{URL: "old", Taken: time.Now().Add(-25 * time.Hour), Detail: 30}, {URL: "recent", Taken: time.Now().Add(-time.Hour), Detail: 4}}}
 	b.sights["c2"] = seen
@@ -525,7 +485,7 @@ func TestCommands(t *testing.T) {
 	}
 	seen.add(rated{URL: "busy", Taken: time.Now(), Detail: 40})
 	seen.add(rated{URL: "busier", Taken: time.Now(), Detail: 90})
-	seen.add(rated{URL: "plain", Taken: time.Now(), Detail: clear})
+	seen.add(rated{URL: "plain", Taken: time.Now(), Detail: clarity.Clear})
 	if len(seen.Best) != 1 || seen.Best[0].URL != "plain" {
 		t.Errorf("got %+v, want the newest of the clear images", seen.Best)
 	}
@@ -552,7 +512,7 @@ func TestCommands(t *testing.T) {
 	// What ended a context comes back in the error.
 	ended, end := context.WithCancelCause(ctx)
 	end(errors.New("ended for the test"))
-	if _, err := load(ended, b.client, nil); !strings.Contains(fmt.Sprint(err), "ended for the test") {
+	if _, err := b.load(ended, nil); !strings.Contains(fmt.Sprint(err), "ended for the test") {
 		t.Errorf("got %v from a load with an ended context, want its cause", err)
 	}
 	if _, err := b.answer(ended, nil, typed(discordgo.InteractionApplicationCommand, "notice", "3"), snap); !strings.Contains(fmt.Sprint(err), "ended for the test") {
@@ -561,7 +521,7 @@ func TestCommands(t *testing.T) {
 
 	// The facts about the volcanoes are only asked for once.
 	delete(snap.infos, "9")
-	if again, err := load(ctx, b.client, snap); err != nil || len(again.infos) != 5 || len(again.notices) != 3 || again.notices[0].URL != "http://vona/2" {
+	if again, err := b.load(ctx, snap); err != nil || len(again.infos) != 5 || len(again.notices) != 3 || again.notices[0].URL != "http://vona/2" {
 		t.Errorf("got %v on a reload, want the infos of the snapshot before and the notices newest first", err)
 	}
 
@@ -719,11 +679,11 @@ func TestLoops(t *testing.T) {
 	start := func(t *testing.T) (*bot, *discord, *snapshot) {
 		t.Chdir(t.TempDir())
 		b := &bot{
-			logger: zap.NewNop(), client: usgs(t, time.Now().Unix()),
+			logger: zap.NewNop(), client: usgs(t, time.Now().Unix()), hans: notices,
 			alertChannels: map[string]string{}, digests: map[string]digest{}, follows: map[string]follow{},
 			stops: map[string]context.CancelCauseFunc{}, sights: map[string]sight{},
 		}
-		snap, err := load(t.Context(), b.client, nil)
+		snap, err := b.load(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,7 +732,7 @@ func TestLoops(t *testing.T) {
 
 			time.Sleep(90 * time.Second)
 			d.wants(t, "without a new image")
-			publish(2, "clear", clear)
+			publish(2, "clear", clarity.Clear)
 			time.Sleep(time.Minute)
 			d.wants(t, "with a new image", "here: |Cam [c1]|http://ashcam/clear.jpg")
 			publish(3, "foggy", 3)
@@ -789,7 +749,7 @@ func TestLoops(t *testing.T) {
 				t.Errorf("got %q and %+v for another follow", got, b.follows)
 			}
 			d.wants(t, "following another", "here: |Cam [c2]")
-			publish(5, "clear", clear)
+			publish(5, "clear", clarity.Clear)
 			time.Sleep(40 * time.Minute)
 			d.wants(t, "with a new image of the webcam followed before")
 
@@ -840,7 +800,7 @@ func TestLoops(t *testing.T) {
 				return up.RoundTrip(r)
 			})
 			// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
-			b.current.Store(&snapshot{infos: snap.infos, volcanoes: []volcano{
+			b.current.Store(&snapshot{infos: snap.infos, volcanoes: []hans.Volcano{
 				{VNum: "3", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, snap.volcanoes[1], {VNum: "4", AlertLevel: "WATCH", ColorCode: "RED"},
 			}})
 			go b.watch(t.Context(), d.session())

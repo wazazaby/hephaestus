@@ -21,6 +21,8 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/wazazaby/ashcam-go"
+	"github.com/wazazaby/ashcam-go/clarity"
+	"github.com/wazazaby/hans-go"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -154,10 +156,6 @@ const (
 	sightsFile  = "sights.json"
 	// framesDir holds the frames of the timelapses, as <webcam>/<unix time>.jpg.
 	framesDir = "frames"
-	// clear is the [detail] from which an image shows its volcano well.
-	clear = 6
-	// minBrightness is the mean brightness, out of 255, under which an image is black.
-	minBrightness = 72
 )
 
 // digest is the daily summary of a server.
@@ -179,6 +177,7 @@ type follow struct {
 type bot struct {
 	logger  *zap.Logger
 	client  *ashcam.Client
+	hans    *hans.Client
 	current atomic.Pointer[snapshot]
 
 	// mu guards everything below, which the commands set up and the files keep.
@@ -196,7 +195,7 @@ type bot struct {
 	sights map[string]sight
 }
 
-// rated is an image and its [detail].
+// rated is an image and its [clarity.Detail].
 type rated struct {
 	URL    string    `json:"url"`
 	Taken  time.Time `json:"taken"`
@@ -217,7 +216,7 @@ type sight struct {
 // than a day, and those that don't show more.
 func (s *sight) add(v rated) {
 	// Past clear, a busier view is not a better one.
-	v.Detail = min(v.Detail, clear)
+	v.Detail = min(v.Detail, clarity.Clear)
 	s.Best = append(slices.DeleteFunc(slices.Clone(s.Best), func(o rated) bool {
 		return time.Since(o.Taken) > 24*time.Hour || o.Detail <= v.Detail
 	}), v)
@@ -385,9 +384,9 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		}
 		return reply{embeds: embeds}, nil
 	case data.Name == "bulletins":
-		bulletins, err := getJSON[[]bulletin](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getRecentNotices")
+		bulletins, err := b.hans.RecentNotices(ctx)
 		if err != nil {
-			return reply{}, err
+			return reply{}, fmt.Errorf("unable to get recent notices, err: %w", err)
 		}
 		return reply{embeds: []*discordgo.MessageEmbed{bulletinsEmbed(bulletins, intOption(data, "days", 7))}}, nil
 	case data.Name == "map":
@@ -421,7 +420,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	}
 
 	// Every other command is about one volcano.
-	var v volcano
+	var v hans.Volcano
 	if data.Name == "random" {
 		watched := snap.withWebcams()
 		v = watched[rand.IntN(len(watched))]
@@ -429,7 +428,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		// The value is a volcano number when picked from the autocomplete,
 		// whatever the user typed otherwise.
 		query, known := name.StringValue(), false
-		if v, known = find(snap.volcanoes, func(v volcano) bool { return v.VNum == query || strings.EqualFold(v.Name, query) }); !known {
+		if v, known = find(snap.volcanoes, func(v hans.Volcano) bool { return v.VNum == query || strings.EqualFold(v.Name, query) }); !known {
 			return reply{content: "I don't know that volcano, pick one from the suggestions."}, nil
 		}
 	}
@@ -469,7 +468,7 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 			}},
 		}, nil
 	case "notice":
-		embed, err := noticeEmbed(ctx, v)
+		embed, err := noticeEmbed(ctx, b.hans, v)
 		return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
 	case "sun":
 		w, _ := snap.sunWebcam(v)
@@ -507,13 +506,13 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 		if img, detail := b.daylight(snap.webcams[v.VNum][0]); detail > best {
 			answer, shown, best = v, img, detail
 		}
-		if best >= clear {
+		if best >= clarity.Clear {
 			break
 		}
 	}
 
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
-	choices := []volcano{answer}
+	choices := []hans.Volcano{answer}
 	for _, v := range watched {
 		if len(choices) < 4 && v.VNum != answer.VNum {
 			choices = append(choices, v)
@@ -555,7 +554,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
-// look downloads an image and returns it with its [detail].
+// look downloads an image and returns it with its [clarity.Detail].
 func (b *bot) look(ctx context.Context, url string) (image.Image, float64, error) {
 	data, err := b.client.Download(ctx, url)
 	if err != nil {
@@ -565,7 +564,7 @@ func (b *bot) look(ctx context.Context, url string) (image.Image, float64, error
 	if err != nil {
 		return nil, 0, fmt.Errorf("unable to decode image, err: %w", err)
 	}
-	return picture, detail(picture), nil
+	return picture, clarity.Detail(picture), nil
 }
 
 // rate looks at the webcams that have a new image, so that no command has to.
@@ -594,7 +593,7 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 					return nil
 				}
 				// A webcam seen for the first time in a day may have shown more before.
-				if known := len(seen.Best) > 0 && time.Since(seen.Best[len(seen.Best)-1].Taken) <= 24*time.Hour; !known && shows < clear {
+				if known := len(seen.Best) > 0 && time.Since(seen.Best[len(seen.Best)-1].Taken) <= 24*time.Hour; !known && shows < clarity.Clear {
 					past, err := b.past(ctx, w)
 					if err != nil {
 						b.logger.Warn("unable to rate the last day", zap.String("webcam", w.Code), zap.Error(err))
@@ -660,7 +659,7 @@ func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
 			continue
 		}
 		seen = append(seen, rated{URL: img.URL, Taken: img.Time, Detail: shows})
-		if shows >= clear {
+		if shows >= clarity.Clear {
 			break
 		}
 	}
@@ -669,7 +668,7 @@ func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
 }
 
 // daylight returns the image of the last 24 hours of a webcam that shows the
-// most, as [bot.rate] saw it, and its [detail]: 0 when none shows anything.
+// most, as [bot.rate] saw it, and its [clarity.Detail]: 0 when none shows anything.
 // Night images are black and fog hides the rest.
 func (b *bot) daylight(w ashcam.Webcam) (ashcam.Image, float64) {
 	b.mu.Lock()
@@ -1009,7 +1008,7 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 			return
 		case <-tick:
 		}
-		snap, err := load(ctx, b.client, b.current.Load())
+		snap, err := b.load(ctx, b.current.Load())
 		if err != nil {
 			b.logger.Error("unable to refresh volcanoes", zap.Error(err))
 			continue

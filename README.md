@@ -1,6 +1,6 @@
 # hephaestus
 
-A Discord bot about US volcanoes. Webcam images come from the USGS Ashcam API through [ashcam-go](https://github.com/wazazaby/ashcam-go), alert levels, notices and facts from USGS HANS.
+A Discord bot about US volcanoes. Webcam images come from the USGS Ashcam API through [ashcam-go](https://github.com/wazazaby/ashcam-go), alert levels, notices and facts from USGS HANS through [hans-go](https://github.com/wazazaby/hans-go).
 
 ## Commands
 

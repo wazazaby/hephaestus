@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/wazazaby/ashcam-go"
+	"github.com/wazazaby/ashcam-go/clarity"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/inconsolata"
@@ -132,49 +133,6 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 	return animation, nil
 }
 
-// detail is how much a picture shows, 0 for a black one: fog is around 3 and
-// a clear view above 6. It is how much the pixels of the picture differ from
-// their neighbors once it is shrunk to the 150 pixels of a thumbnail, which
-// averages the noise of a dark image out.
-func detail(picture image.Image) float64 {
-	bounds := picture.Bounds()
-	var luma []uint8
-	var stride int
-	if decoded, ok := picture.(*image.YCbCr); ok {
-		luma, stride = decoded.Y, decoded.YStride
-	} else {
-		gray := image.NewGray(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
-		draw.Draw(gray, gray.Rect, picture, bounds.Min, draw.Src)
-		luma, stride = gray.Pix, gray.Stride
-	}
-	block := max(bounds.Dx()/150, 1)
-	width, height := bounds.Dx()/block, bounds.Dy()/block
-	small := make([]int, width*height)
-	for i := range small {
-		for dy := range block {
-			row := luma[(i/width*block+dy)*stride+i%width*block:]
-			for dx := range block {
-				small[i] += int(row[dx])
-			}
-		}
-		small[i] /= block * block
-	}
-	var brightness, differences, pixels int
-	for y := range height - 1 {
-		for x := range width - 1 {
-			here, right, below := small[y*width+x], small[y*width+x+1], small[(y+1)*width+x]
-			brightness += here
-			differences += max(here-right, right-here) + max(here-below, below-here)
-			pixels++
-		}
-	}
-	if brightness/pixels < minBrightness {
-		return 0
-	}
-	// A bright picture always beats a black one.
-	return float64(differences)/float64(pixels) + 1
-}
-
 // fetch downloads images, eight at a time. One that fails is left empty.
 func fetch(ctx context.Context, client *ashcam.Client, images []ashcam.Image) [][]byte {
 	pictures := make([][]byte, len(images))
@@ -201,7 +159,7 @@ func animate(pictures [][]byte, delay int) (*bytes.Buffer, error) {
 			if err != nil {
 				return
 			}
-			black[i] = detail(decoded) == 0
+			black[i] = clarity.Detail(decoded) == 0
 			bounds := decoded.Bounds()
 			width := min(bounds.Dx(), maxWidth)
 			scaled := image.NewRGBA(image.Rect(0, 0, width, bounds.Dy()*width/bounds.Dx()))
@@ -317,7 +275,7 @@ func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, regi
 			continue
 		}
 
-		legend = append(legend, fmt.Sprintf("**%d.** %s **%s**: %s", len(legend)+1, emoji, v.Name, v.status()))
+		legend = append(legend, fmt.Sprintf("**%d.** %s **%s**: %s", len(legend)+1, emoji, v.Name, status(v)))
 		// The number goes in a white box right of the dot.
 		label := strconv.Itoa(len(legend))
 		left, top := cx+radius+5, cy-9

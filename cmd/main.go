@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -12,6 +11,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/vrischmann/envconfig"
 	"github.com/wazazaby/ashcam-go"
+	"github.com/wazazaby/hans-go"
 	"go.uber.org/zap"
 )
 
@@ -33,9 +33,9 @@ func main() {
 	defer stop()
 
 	b := &bot{
-		logger: logger,
-		// ashcam-go retries by itself, so it gets the transport without the retry.
-		client:        ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: usgsTransport})),
+		logger:        logger,
+		client:        ashcam.NewClient(ashcam.WithHTTPClient(httpClient)),
+		hans:          hans.NewClient(hans.WithHTTPClient(httpClient)),
 		alertChannels: map[string]string{},
 		digests:       map[string]digest{},
 		scores:        map[string]map[string]score{},
@@ -44,7 +44,7 @@ func main() {
 		stops:         map[string]context.CancelCauseFunc{},
 	}
 
-	snap, err := load(ctx, b.client, nil)
+	snap, err := b.load(ctx, nil)
 	for err != nil {
 		logger.Warn("unable to load volcanoes, retrying", zap.Error(err))
 		select {
@@ -53,7 +53,7 @@ func main() {
 			return
 		case <-time.After(10 * time.Second):
 		}
-		snap, err = load(ctx, b.client, nil)
+		snap, err = b.load(ctx, nil)
 	}
 	b.current.Store(snap)
 	logger.Info("loaded volcanoes", zap.Int("volcanoes", len(snap.volcanoes)), zap.Int("with_webcams", len(snap.webcams)))
