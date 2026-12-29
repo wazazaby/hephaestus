@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/wazazaby/ashcam-go"
+	"golang.org/x/sync/errgroup"
 )
 
 // HANS is the USGS notification service, it knows the alert level and the
@@ -99,8 +99,6 @@ type snapshot struct {
 	// webcams holds the webcams with an image from the last 24 hours, keyed by
 	// volcano number, daytime and newest images first.
 	webcams map[string][]ashcam.Webcam
-	// names holds the name of every webcam, keyed by webcam code.
-	names map[string]string
 }
 
 // usable reports whether a command has something to show for a volcano.
@@ -122,13 +120,18 @@ func (s *snapshot) usable(command string, v volcano) bool {
 // sunWebcam returns a webcam of the volcano that knows its sunrise and sunset,
 // which takes coordinates.
 func (s *snapshot) sunWebcam(v volcano) (ashcam.Webcam, bool) {
-	idx := slices.IndexFunc(s.catalog, func(w ashcam.Webcam) bool {
+	return find(s.catalog, func(w ashcam.Webcam) bool {
 		return w.VNum == v.VNum && w.Sun.TimeOfDay() != ashcam.UnknownTimeOfDay
 	})
-	if idx < 0 {
-		return ashcam.Webcam{}, false
+}
+
+// find returns the first element f accepts.
+func find[E any](s []E, f func(E) bool) (E, bool) {
+	if idx := slices.IndexFunc(s, f); idx >= 0 {
+		return s[idx], true
 	}
-	return s.catalog[idx], true
+	var zero E
+	return zero, false
 }
 
 // withWebcams returns the volcanoes that have a recent webcam image.
@@ -194,27 +197,41 @@ func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, e
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("loading the volcanoes took more than a minute"))
 	defer cancel()
 	var (
-		volcanoes                                   []volcano
-		us                                          []volcanoInfo
-		catalog                                     []ashcam.Webcam
-		notices                                     []vona
-		volcanoesErr, usErr, catalogErr, noticesErr error
-		wg                                          sync.WaitGroup
+		volcanoes []volcano
+		catalog   []ashcam.Webcam
+		notices   []vona
+		infos     map[string]volcanoInfo
 	)
-	wg.Go(func() { volcanoes, volcanoesErr = getJSON[[]volcano](ctx, hansURL+"/getMonitoredVolcanoes") })
-	wg.Go(func() {
-		notices, noticesErr = getJSON[[]vona](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getVonasWithinLastYear")
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		volcanoes, err = getJSON[[]volcano](ctx, hansURL+"/getMonitoredVolcanoes")
+		return err
 	})
-	wg.Go(func() {
-		if catalog, catalogErr = cams.Webcams(ctx); catalogErr != nil {
-			catalogErr = fmt.Errorf("unable to get webcams, err: %w", catalogErr)
+	g.Go(func() (err error) {
+		notices, err = getJSON[[]vona](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getVonasWithinLastYear")
+		return err
+	})
+	g.Go(func() (err error) {
+		if catalog, err = cams.Webcams(ctx); err != nil {
+			err = fmt.Errorf("unable to get webcams, err: %w", err)
 		}
+		return err
 	})
-	if old == nil {
-		wg.Go(func() { us, usErr = getJSON[[]volcanoInfo](ctx, hansURL+"/getUSVolcanoes") })
+	if old != nil {
+		infos = old.infos
+	} else {
+		g.Go(func() error {
+			us, err := getJSON[[]volcanoInfo](ctx, hansURL+"/getUSVolcanoes")
+			infos = make(map[string]volcanoInfo, len(us))
+			for _, info := range us {
+				// Discord refuses the links with a space, which 20 of them have.
+				info.URL = strings.ReplaceAll(info.URL, " ", "%20")
+				infos[info.VNum] = info
+			}
+			return err
+		})
 	}
-	wg.Wait()
-	if err := cmp.Or(volcanoesErr, usErr, catalogErr, noticesErr); err != nil {
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 
@@ -222,20 +239,7 @@ func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, e
 	volcanoes = slices.DeleteFunc(volcanoes, func(v volcano) bool { return v.VNum == "" })
 	slices.SortFunc(volcanoes, func(a, b volcano) int { return cmp.Compare(a.Name, b.Name) })
 	slices.SortFunc(notices, func(a, b vona) int { return cmp.Compare(b.SentUnix, a.SentUnix) })
-	infos := make(map[string]volcanoInfo, len(us))
-	for _, info := range us {
-		// Discord refuses the links with a space, which 20 of them have.
-		info.URL = strings.ReplaceAll(info.URL, " ", "%20")
-		infos[info.VNum] = info
-	}
-	if old != nil {
-		infos = old.infos
-	}
 
-	names := make(map[string]string, len(catalog))
-	for _, w := range catalog {
-		names[w.Code] = w.Name
-	}
 	night := func(w ashcam.Webcam) int {
 		if w.NewestImage.TimeOfDay == ashcam.Night {
 			return 1
@@ -254,5 +258,5 @@ func load(ctx context.Context, cams *ashcam.Client, old *snapshot) (*snapshot, e
 		webcams[v.VNum] = fresh
 	}
 
-	return &snapshot{volcanoes: volcanoes, infos: infos, notices: notices, catalog: catalog, webcams: webcams, names: names}, nil
+	return &snapshot{volcanoes: volcanoes, infos: infos, notices: notices, catalog: catalog, webcams: webcams}, nil
 }

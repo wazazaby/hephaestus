@@ -22,6 +22,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/wazazaby/ashcam-go"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 var nameOption = []*discordgo.ApplicationCommandOption{{
@@ -144,8 +145,7 @@ var commands = []*discordgo.ApplicationCommand{
 	},
 }
 
-// These files keep what /alerts, /follow and /digest set up, and the quiz
-// scores, across restarts.
+// These files keep what the bot knows across restarts.
 const (
 	alertsFile  = "alerts.json"
 	followsFile = "follows.json"
@@ -155,9 +155,7 @@ const (
 	// framesDir holds the frames of the timelapses, as <webcam>/<unix time>.jpg.
 	framesDir = "frames"
 	// clear is the [detail] from which an image shows its volcano well.
-	clear = 12
-	// thumbClear is the same for a thumbnail, which is 150 pixels wide.
-	thumbClear = 6
+	clear = 6
 	// minBrightness is the mean brightness, out of 255, under which an image is black.
 	minBrightness = 72
 )
@@ -216,11 +214,12 @@ type sight struct {
 }
 
 // add takes a new image in, and drops the ones it makes useless: the older
-// than a day, and those that don't show more. Past clear, a busier view is not
-// a better one.
+// than a day, and those that don't show more.
 func (s *sight) add(v rated) {
+	// Past clear, a busier view is not a better one.
+	v.Detail = min(v.Detail, clear)
 	s.Best = append(slices.DeleteFunc(slices.Clone(s.Best), func(o rated) bool {
-		return time.Since(o.Taken) > 24*time.Hour || min(o.Detail, clear) <= min(v.Detail, clear)
+		return time.Since(o.Taken) > 24*time.Hour || o.Detail <= v.Detail
 	}), v)
 }
 
@@ -231,11 +230,15 @@ type score struct {
 }
 
 func option(data discordgo.ApplicationCommandInteractionData, name string) (*discordgo.ApplicationCommandInteractionDataOption, bool) {
-	idx := slices.IndexFunc(data.Options, func(o *discordgo.ApplicationCommandInteractionDataOption) bool { return o.Name == name })
-	if idx < 0 {
-		return nil, false
+	return find(data.Options, func(o *discordgo.ApplicationCommandInteractionDataOption) bool { return o.Name == name })
+}
+
+// intOption returns a number given to a command, or what it is otherwise.
+func intOption(data discordgo.ApplicationCommandInteractionData, name string, otherwise int64) int64 {
+	if o, ok := option(data, name); ok {
+		return o.IntValue()
 	}
-	return data.Options[idx], true
+	return otherwise
 }
 
 // reply is what a command answers with: a text, or embeds that can point at
@@ -376,21 +379,17 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	case data.Name == "tallest":
 		return reply{embeds: []*discordgo.MessageEmbed{tallestEmbed(snap)}}, nil
 	case data.Name == "eruptions":
-		embeds := eruptionEmbeds(b.sharpen(snap, snap.erupting()...), snap.notices)
+		embeds := eruptionEmbeds(snap)
 		if len(embeds) == 0 {
 			return reply{content: "No volcano is at ORANGE or RED right now, `/status` lists the ones above normal."}, nil
 		}
 		return reply{embeds: embeds}, nil
 	case data.Name == "bulletins":
-		days := int64(7)
-		if o, ok := option(data, "days"); ok {
-			days = o.IntValue()
-		}
 		bulletins, err := getJSON[[]bulletin](ctx, "https://volcanoes.usgs.gov/hans-public/api/notice/getRecentNotices")
 		if err != nil {
 			return reply{}, err
 		}
-		return reply{embeds: []*discordgo.MessageEmbed{bulletinsEmbed(bulletins, days)}}, nil
+		return reply{embeds: []*discordgo.MessageEmbed{bulletinsEmbed(bulletins, intOption(data, "days", 7))}}, nil
 	case data.Name == "map":
 		region := "Alaska"
 		if o, ok := option(data, "region"); ok {
@@ -429,23 +428,16 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	} else {
 		// The value is a volcano number when picked from the autocomplete,
 		// whatever the user typed otherwise.
-		query := name.StringValue()
-		idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool {
-			return v.VNum == query || strings.EqualFold(v.Name, query)
-		})
-		if idx < 0 {
+		query, known := name.StringValue(), false
+		if v, known = find(snap.volcanoes, func(v volcano) bool { return v.VNum == query || strings.EqualFold(v.Name, query) }); !known {
 			return reply{content: "I don't know that volcano, pick one from the suggestions."}, nil
 		}
-		v = snap.volcanoes[idx]
 	}
 	if !snap.usable(data.Name, v) {
 		return reply{content: "I have nothing to show for " + v.Name + " here, the suggestions only list the volcanoes that work."}, nil
 	}
 	color, _ := colorOf(v.ColorCode)
 	cams := snap.webcams[v.VNum]
-	if slices.Contains([]string{"volcano", "random", "webcam", "webcams", "compare", "timelapse", "follow"}, data.Name) {
-		cams = b.clearest(cams)
-	}
 
 	switch data.Name {
 	case "webcam":
@@ -454,66 +446,49 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		return reply{embeds: webcamEmbeds(cams[:1], color), components: webcamMenu(cams, cams[0].Code)}, nil
 	case "compare":
 		return reply{embeds: compareEmbeds(cams[slices.IndexFunc(cams, hasClearImage)], color)}, nil
-	case "timelapse":
-		animation, err := timelapse(ctx, b.client, cams[0])
+	case "timelapse", "month":
+		cam, build, period := cams[0], timelapse, "The last 24 hours."
+		if data.Name == "month" {
+			// The webcam with the longest archive, some are a few days old.
+			cam = slices.MinFunc(cams, func(a, b ashcam.Webcam) int { return a.FirstImage.Compare(b.FirstImage) })
+			build, period = monthlapse, "The last 30 days, one image a day."
+		}
+		animation, err := build(ctx, b.client, cam)
 		if err != nil {
 			return reply{}, err
 		}
+		file := data.Name + ".gif"
 		return reply{
-			files: []*discordgo.File{{Name: "timelapse.gif", ContentType: "image/gif", Reader: animation}},
+			files: []*discordgo.File{{Name: file, ContentType: "image/gif", Reader: animation}},
 			embeds: []*discordgo.MessageEmbed{{
-				Title:       cams[0].Name,
-				URL:         cams[0].ExternalURL,
-				Description: "The last 24 hours.",
+				Title:       cam.Name,
+				URL:         cam.ExternalURL,
+				Description: period,
 				Color:       color,
-				Image:       &discordgo.MessageEmbedImage{URL: "attachment://timelapse.gif"},
+				Image:       &discordgo.MessageEmbedImage{URL: "attachment://" + file},
 			}},
 		}, nil
 	case "notice":
 		embed, err := noticeEmbed(ctx, v)
 		return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
-	case "month":
-		// The webcam with the longest archive, some are a few days old.
-		cam := slices.MinFunc(cams, func(a, b ashcam.Webcam) int { return a.FirstImage.Compare(b.FirstImage) })
-		animation, err := monthlapse(ctx, b.client, cam)
-		if err != nil {
-			return reply{}, err
-		}
-		return reply{
-			files: []*discordgo.File{{Name: "month.gif", ContentType: "image/gif", Reader: animation}},
-			embeds: []*discordgo.MessageEmbed{{
-				Title:       cam.Name,
-				URL:         cam.ExternalURL,
-				Description: "The last 30 days, one image a day.",
-				Color:       color,
-				Image:       &discordgo.MessageEmbedImage{URL: "attachment://month.gif"},
-			}},
-		}, nil
 	case "sun":
 		w, _ := snap.sunWebcam(v)
 		return reply{embeds: []*discordgo.MessageEmbed{sunEmbed(v, w)}}, nil
 	case "history":
-		return reply{embeds: []*discordgo.MessageEmbed{historyEmbed(v, snap.infos[v.VNum], snap.notices)}}, nil
+		return reply{embeds: []*discordgo.MessageEmbed{historyEmbed(snap, v)}}, nil
 	case "nearby":
 		info := snap.infos[v.VNum]
-		radius := 100.0
-		if o, ok := option(data, "radius"); ok {
-			radius = float64(o.IntValue())
-		}
+		radius := float64(intOption(data, "radius", 100))
 		near := ashcam.Near(snap.catalog, info.Latitude, info.Longitude, radius)
 		if len(near) == 0 {
 			return reply{content: fmt.Sprintf("USGS has no located webcam within %.0f km of %s.", radius, v.Name)}, nil
 		}
-		return reply{embeds: []*discordgo.MessageEmbed{nearbyEmbed(v, info, near, radius, color)}}, nil
+		return reply{embeds: []*discordgo.MessageEmbed{nearbyEmbed(v, info, near, radius)}}, nil
 	case "follow":
-		minutes := int64(30)
-		if o, ok := option(data, "every"); ok {
-			minutes = o.IntValue()
-		}
 		// The image posted right away is one that shows something.
 		w := cams[0]
 		w.NewestImage, _ = b.daylight(w)
-		return reply{content: b.setFollow(botCtx, s, i, &w, minutes)}, nil
+		return reply{content: b.setFollow(botCtx, s, i, &w, intOption(data, "every", 30))}, nil
 	}
 	return reply{embeds: []*discordgo.MessageEmbed{volcanoEmbed(snap, v, cams)}}, nil
 }
@@ -529,7 +504,7 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
 	answer, shown, best := watched[0], snap.webcams[watched[0].VNum][0].NewestImage, 0.0
 	for _, v := range watched[:4] {
-		if img, detail := b.daylight(b.clearest(snap.webcams[v.VNum])[0]); detail > best {
+		if img, detail := b.daylight(snap.webcams[v.VNum][0]); detail > best {
 			answer, shown, best = v, img, detail
 		}
 		if best >= clear {
@@ -547,13 +522,9 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	rand.Shuffle(len(choices), func(i, j int) { choices[i], choices[j] = choices[j], choices[i] })
 
 	// The image is attached, its URL would give the webcam away.
-	picture, err := b.client.Download(ctx, shown.URL)
+	decoded, _, err := b.look(ctx, shown.URL)
 	if err != nil {
-		return reply{}, fmt.Errorf("unable to download quiz image, err: %w", err)
-	}
-	decoded, err := jpeg.Decode(bytes.NewReader(picture))
-	if err != nil {
-		return reply{}, fmt.Errorf("unable to decode quiz image, err: %w", err)
+		return reply{}, err
 	}
 	// The webcams print their name along the top or the bottom of their images.
 	frame := decoded.Bounds()
@@ -584,17 +555,17 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}, nil
 }
 
-// look downloads an image and returns its [detail], measured step pixels apart.
-func (b *bot) look(ctx context.Context, url string, step int) (float64, error) {
+// look downloads an image and returns it with its [detail].
+func (b *bot) look(ctx context.Context, url string) (image.Image, float64, error) {
 	data, err := b.client.Download(ctx, url)
 	if err != nil {
-		return 0, fmt.Errorf("unable to download image, err: %w", err)
+		return nil, 0, fmt.Errorf("unable to download image, err: %w", err)
 	}
 	picture, err := jpeg.Decode(bytes.NewReader(data))
 	if err != nil {
-		return 0, fmt.Errorf("unable to decode image, err: %w", err)
+		return nil, 0, fmt.Errorf("unable to decode image, err: %w", err)
 	}
-	return detail(picture, step), nil
+	return picture, detail(picture), nil
 }
 
 // rate looks at the webcams that have a new image, so that no command has to.
@@ -603,34 +574,31 @@ func (b *bot) look(ctx context.Context, url string, step int) (float64, error) {
 func (b *bot) rate(ctx context.Context, snap *snapshot) {
 	ctx, cancel := context.WithTimeoutCause(ctx, 4*time.Minute, errors.New("rating the new images took more than 4 minutes"))
 	defer cancel()
-	slots := make(chan struct{}, 8)
+	b.mu.Lock()
+	sights := maps.Clone(b.sights)
+	b.mu.Unlock()
 	start, images := time.Now(), 0
-	var wg sync.WaitGroup
+	var g errgroup.Group
+	g.SetLimit(8)
 	for _, cams := range snap.webcams {
 		for _, w := range cams {
-			b.mu.Lock()
-			seen := b.sights[w.Code]
-			b.mu.Unlock()
+			seen := sights[w.Code]
 			if seen.Newest == w.NewestImage.URL {
 				continue
 			}
 			images++
-			wg.Go(func() {
-				slots <- struct{}{}
-				defer func() { <-slots }()
-				shows, err := b.look(ctx, w.CurrentThumbImageURL, 1)
+			g.Go(func() error {
+				_, shows, err := b.look(ctx, w.CurrentThumbImageURL)
 				if err != nil {
 					b.logger.Warn("unable to rate image", zap.String("webcam", w.Code), zap.Error(err))
-					return
+					return nil
 				}
-				shows = shows * clear / thumbClear
 				// A webcam seen for the first time in a day may have shown more before.
-				known := slices.ContainsFunc(seen.Best, func(v rated) bool { return time.Since(v.Taken) <= 24*time.Hour })
-				if !known && shows < clear {
+				if known := len(seen.Best) > 0 && time.Since(seen.Best[len(seen.Best)-1].Taken) <= 24*time.Hour; !known && shows < clear {
 					past, err := b.past(ctx, w)
 					if err != nil {
 						b.logger.Warn("unable to rate the last day", zap.String("webcam", w.Code), zap.Error(err))
-						return
+						return nil
 					}
 					for _, v := range past {
 						seen.add(v)
@@ -639,11 +607,7 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 				seen.add(rated{URL: w.NewestImage.URL, Taken: w.NewestImage.Time, Detail: shows})
 				seen.Newest = w.NewestImage.URL
 
-				every := 24 * time.Hour / 20
-				if daylight := w.Sun.Daylight(); daylight > 0 {
-					every = daylight / 20
-				}
-				if shows > 0 && w.NewestImage.Time.Sub(seen.Framed) >= every {
+				if every := cmp.Or(w.Sun.Daylight(), 24*time.Hour) / 20; shows > 0 && w.NewestImage.Time.Sub(seen.Framed) >= every {
 					dir := filepath.Join(framesDir, w.Code)
 					os.MkdirAll(dir, 0o755)
 					frame, err := b.client.Download(ctx, w.CurrentMediumImageURL)
@@ -660,18 +624,22 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 				b.mu.Lock()
 				b.sights[w.Code] = seen
 				b.mu.Unlock()
+				return nil
 			})
 		}
 	}
-	wg.Wait()
+	g.Wait()
+	if images == 0 {
+		return
+	}
 	b.mu.Lock()
 	b.save(sightsFile, b.sights)
 	b.mu.Unlock()
 	b.logger.Info("rated the new images", zap.Int("images", images), zap.Duration("took", time.Since(start)))
 }
 
-// past rates one image every two hours of the last day of a webcam, oldest
-// first and up to a clear one.
+// past rates one daytime image every two hours of the last day of a webcam,
+// oldest first and up to a clear one.
 func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
 	images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 	if err != nil {
@@ -680,11 +648,14 @@ func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
 	var seen []rated
 	last := w.NewestImage.Time
 	for _, img := range images {
-		if last.Sub(img.Time) < 2*time.Hour {
+		if last.Sub(img.Time) < 2*time.Hour || img.TimeOfDay == ashcam.Night {
 			continue
 		}
 		last = img.Time
-		shows, err := b.look(ctx, img.URL, 8)
+		_, shows, err := b.look(ctx, img.URL)
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		if err != nil {
 			continue
 		}
@@ -711,30 +682,20 @@ func (b *bot) daylight(w ashcam.Webcam) (ashcam.Image, float64) {
 	return w.NewestImage, 0
 }
 
-// clearest puts first the webcams that show something, then the foggy ones,
-// then the black ones.
-func (b *bot) clearest(cams []ashcam.Webcam) []ashcam.Webcam {
-	shows := make(map[string]float64, len(cams))
-	for _, w := range cams {
-		_, shows[w.Code] = b.daylight(w)
-	}
-	sorted := slices.Clone(cams)
-	slices.SortStableFunc(sorted, func(x, y ashcam.Webcam) int {
-		return cmp.Compare(min(shows[y.Code], clear), min(shows[x.Code], clear))
-	})
-	return sorted
-}
-
-// sharpen returns the snapshot with the clearest webcam of these volcanoes first.
-func (b *bot) sharpen(snap *snapshot, volcanoes ...volcano) *snapshot {
-	sharp := *snap
-	sharp.webcams = maps.Clone(snap.webcams)
-	for _, v := range volcanoes {
-		if cams := snap.webcams[v.VNum]; len(cams) > 1 {
-			sharp.webcams[v.VNum] = b.clearest(cams)
+// sorted returns the snapshot with the webcams of each volcano that show
+// something first, then the foggy ones, then the black ones.
+func (b *bot) sorted(snap *snapshot) *snapshot {
+	sorted := *snap
+	sorted.webcams = make(map[string][]ashcam.Webcam, len(snap.webcams))
+	for vnum, cams := range snap.webcams {
+		shows := make(map[string]float64, len(cams))
+		for _, w := range cams {
+			_, shows[w.Code] = b.daylight(w)
 		}
+		sorted.webcams[vnum] = slices.Clone(cams)
+		slices.SortStableFunc(sorted.webcams[vnum], func(x, y ashcam.Webcam) int { return cmp.Compare(shows[y.Code], shows[x.Code]) })
 	}
-	return &sharp
+	return &sorted
 }
 
 // brighten swaps the black or foggy images of the embeds for clearer ones.
@@ -743,11 +704,8 @@ func (b *bot) brighten(snap *snapshot, embeds []*discordgo.MessageEmbed) {
 		if embed.Image == nil {
 			continue
 		}
-		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.NewestImage.URL == embed.Image.URL })
-		if idx < 0 {
-			continue
-		}
-		if img, detail := b.daylight(snap.catalog[idx]); detail > 0 && img.URL != embed.Image.URL {
+		w, ok := find(snap.catalog, func(w ashcam.Webcam) bool { return w.NewestImage.URL == embed.Image.URL })
+		if img, detail := b.daylight(w); ok && detail > 0 && img.URL != embed.Image.URL {
 			embed.Image.URL = img.URL
 			embed.Timestamp = img.Time.Format(time.RFC3339)
 		}
@@ -756,15 +714,12 @@ func (b *bot) brighten(snap *snapshot, embeds []*discordgo.MessageEmbed) {
 
 // click answers a quiz button or the webcam menu of /webcams.
 func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot, user *discordgo.User, data discordgo.MessageComponentInteractionData) {
-	update := &discordgo.InteractionResponseData{Components: []discordgo.MessageComponent{}}
-
-	if kind, ids, _ := strings.Cut(data.CustomID, ":"); kind == "webcam" {
-		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == data.Values[0] })
-		if idx < 0 {
+	kind, ids, _ := strings.Cut(data.CustomID, ":")
+	if kind == "webcam" {
+		w, ok := find(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == data.Values[0] })
+		if !ok {
 			return
 		}
-		w := snap.catalog[idx]
-		// Looking for a clear image can take longer than Discord waits for an answer.
 		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to acknowledge click", zap.String("component", data.CustomID), zap.Error(err))
 			return
@@ -776,42 +731,40 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 			s.FollowupMessageCreate(i.Interaction, false, &discordgo.WebhookParams{Content: sorry, Flags: discordgo.MessageFlagsEphemeral}, discordgo.WithContext(ctx))
 		}
 		return
-	} else {
-		// A quiz is settled on its first click: its buttons carry the answer
-		// and the volcano they stand for.
-		answer, picked, _ := strings.Cut(ids, ":")
-		embed := &discordgo.MessageEmbed{
-			Title:       "It was " + snap.infos[answer].Name,
-			URL:         snap.infos[answer].URL,
-			Description: fmt.Sprintf("❌ <@%s> said %s.", user.ID, snap.infos[picked].Name),
-			Color:       0xe74c3c,
-			Image:       &discordgo.MessageEmbedImage{URL: "attachment://quiz.jpg"},
-		}
-		if picked == answer {
-			embed.Description = fmt.Sprintf("✅ <@%s> got it right.", user.ID)
-			embed.Color = 0x2ecc71
-		}
-		update.Embeds = []*discordgo.MessageEmbed{embed}
+	}
 
-		if i.GuildID != "" {
-			b.mu.Lock()
-			if b.scores[i.GuildID] == nil {
-				b.scores[i.GuildID] = map[string]score{}
-			}
-			sc := b.scores[i.GuildID][user.ID]
-			sc.Total++
-			if picked == answer {
-				sc.Right++
-			}
-			b.scores[i.GuildID][user.ID] = sc
-			b.save(scoresFile, b.scores)
-			b.mu.Unlock()
+	// A quiz is settled on its first click: its buttons carry the answer and
+	// the volcano they stand for.
+	answer, picked, _ := strings.Cut(ids, ":")
+	embed := &discordgo.MessageEmbed{
+		Title:       "It was " + snap.infos[answer].Name,
+		URL:         snap.infos[answer].URL,
+		Description: fmt.Sprintf("❌ <@%s> said %s.", user.ID, snap.infos[picked].Name),
+		Color:       0xe74c3c,
+		Image:       &discordgo.MessageEmbedImage{URL: "attachment://quiz.jpg"},
+	}
+	if picked == answer {
+		embed.Description = fmt.Sprintf("✅ <@%s> got it right.", user.ID)
+		embed.Color = 0x2ecc71
+	}
+	if i.GuildID != "" {
+		b.mu.Lock()
+		if b.scores[i.GuildID] == nil {
+			b.scores[i.GuildID] = map[string]score{}
 		}
+		sc := b.scores[i.GuildID][user.ID]
+		sc.Total++
+		if picked == answer {
+			sc.Right++
+		}
+		b.scores[i.GuildID][user.ID] = sc
+		b.save(scoresFile, b.scores)
+		b.mu.Unlock()
 	}
 
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseUpdateMessage,
-		Data: update,
+		Data: &discordgo.InteractionResponseData{Embeds: []*discordgo.MessageEmbed{embed}, Components: []discordgo.MessageComponent{}},
 	}, discordgo.WithContext(ctx)); err != nil {
 		b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
@@ -863,23 +816,19 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 	}
 
 	content := "The digest is no longer posted in this server."
-	d, subscribed := digest{Hour: 8, Day: time.Now().UTC().Format(time.DateOnly)}, false
-	if o, ok := option(data, "hour"); ok {
-		d.Hour = int(o.IntValue())
-	}
+	d := digest{Hour: int(intOption(data, "hour", 8)), Day: time.Now().UTC().Format(time.DateOnly)}
 	if o, ok := option(data, "channel"); ok {
 		d.Channel = o.ChannelValue(nil).ID
 		// Posting one right away proves the bot can write there.
 		if _, err := s.ChannelMessageSendEmbed(d.Channel, b.digest(snap), discordgo.WithContext(ctx)); err != nil {
 			return "I can't post in <#" + d.Channel + ">, give me access to it first."
 		}
-		subscribed = true
 		content = fmt.Sprintf("The digest will be posted in <#%s> every day at %02d:00 UTC.", d.Channel, d.Hour)
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if subscribed {
+	if d.Channel != "" {
 		b.digests[guild] = d
 	} else {
 		delete(b.digests, guild)
@@ -890,10 +839,7 @@ func (b *bot) setDigest(ctx context.Context, s *discordgo.Session, guild string,
 
 // digest sums the day up, with the clearest view of the most active volcano.
 func (b *bot) digest(snap *snapshot) *discordgo.MessageEmbed {
-	if watched := snap.withWebcams(); len(watched) > 0 {
-		snap = b.sharpen(snap, slices.MaxFunc(watched, byRank))
-	}
-	embed := digestEmbed(snap, snap.notices)
+	embed := digestEmbed(snap)
 	b.brighten(snap, []*discordgo.MessageEmbed{embed})
 	return embed
 }
@@ -998,7 +944,7 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 	content := "No webcam is followed in this channel anymore."
 	if w != nil {
 		// Posting right away proves the bot can write there.
-		if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(w.Name, w.NewestImage), discordgo.WithContext(ctx)); err != nil {
+		if _, err := s.ChannelMessageSendEmbed(channel, imageEmbed(w.Name, 0x3498db, w.NewestImage), discordgo.WithContext(ctx)); err != nil {
 			content = "I can't post in this channel, give me access to it first."
 		} else {
 			f := follow{Guild: i.GuildID, Webcam: w.Code, Name: w.Name, Minutes: minutes}
@@ -1017,12 +963,8 @@ func (b *bot) setFollow(ctx context.Context, s *discordgo.Session, i *discordgo.
 func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel string, f follow) {
 	ctx, b.stops[channel] = context.WithCancelCause(ctx)
 	newest := func() ashcam.Image {
-		snap := b.current.Load()
-		idx := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == f.Webcam })
-		if idx < 0 {
-			return ashcam.Image{}
-		}
-		return snap.catalog[idx].NewestImage
+		w, _ := find(b.current.Load().catalog, func(w ashcam.Webcam) bool { return w.Code == f.Webcam })
+		return w.NewestImage
 	}
 	go func() {
 		var posted time.Time
@@ -1035,18 +977,18 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 			case <-time.After(time.Minute):
 			}
 			img := newest()
-			if img.ID == seen || time.Since(posted) < time.Duration(f.Minutes)*time.Minute {
+			b.mu.Lock()
+			last := b.sights[f.Webcam]
+			b.mu.Unlock()
+			// An image waits to be rated: the night ones are black.
+			if img.ID == seen || last.Newest != img.URL || time.Since(posted) < time.Duration(f.Minutes)*time.Minute {
 				continue
 			}
 			seen = img.ID
-			// Night images are black.
-			lookCtx, cancel := context.WithTimeoutCause(ctx, time.Minute, errors.New("looking at a followed image took more than a minute"))
-			shows, _ := b.look(lookCtx, img.URL, 8)
-			cancel()
-			if shows == 0 {
+			if last.Best[len(last.Best)-1].Detail == 0 {
 				continue
 			}
-			if _, err := s.ChannelMessageSendEmbed(channel, followEmbed(f.Name, img), discordgo.WithContext(ctx)); err != nil {
+			if _, err := s.ChannelMessageSendEmbed(channel, imageEmbed(f.Name, 0x3498db, img), discordgo.WithContext(ctx)); err != nil {
 				b.logger.Error("unable to post followed image", zap.String("channel", channel), zap.Error(err))
 				continue
 			}
@@ -1055,25 +997,27 @@ func (b *bot) startFollow(ctx context.Context, s *discordgo.Session, channel str
 	}()
 }
 
-// watch reloads the volcanoes every 5 minutes, rates their new images and
-// posts the alert level changes in the channels subscribed with /alerts.
+// watch reloads the volcanoes every 5 minutes, posts the alert level changes
+// in the channels subscribed with /alerts and rates the new images.
 func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 	b.rate(ctx, b.current.Load())
+	b.current.Store(b.sorted(b.current.Load()))
+	tick := time.Tick(5 * time.Minute)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Minute):
+		case <-tick:
 		}
 		snap, err := load(ctx, b.client, b.current.Load())
 		if err != nil {
 			b.logger.Error("unable to refresh volcanoes", zap.Error(err))
 			continue
 		}
+		// The alerts don't wait for the new images to be rated.
+		snap = b.sorted(snap)
 		old := b.current.Swap(snap)
-		moved := slices.DeleteFunc(slices.Clone(snap.volcanoes), func(v volcano) bool { return slices.Contains(old.volcanoes, v) })
-		b.rate(ctx, snap)
-		embeds := alertEmbeds(old, b.sharpen(snap, moved...))
+		embeds := alertEmbeds(old, snap)
 		b.brighten(snap, embeds)
 
 		b.mu.Lock()
@@ -1087,5 +1031,7 @@ func (b *bot) watch(ctx context.Context, session *discordgo.Session) {
 				}
 			}
 		}
+		b.rate(ctx, snap)
+		b.current.Store(b.sorted(snap))
 	}
 }

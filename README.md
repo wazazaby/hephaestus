@@ -42,7 +42,7 @@ These need the Manage Server permission:
 
 A night image is black and a foggy one shows nothing, so the bot measures the brightness and detail of an image and shows the clearest one a webcam took in the last 24 hours. When a volcano has several webcams, the one with the clearest image is used.
 
-No command waits for that: every 5 minutes the bot downloads the thumbnail of each new image, 1 to 3 KB, and rates it. It also keeps the 800 pixel version of about 20 images a day per webcam, which `/timelapse` uses once it has 12 of them, and asks USGS for the images until then. `/month` uses the webcam with the longest archive. `/activity` shows its images as they are. `/follow` skips black images.
+No command waits for that: every 5 minutes the bot downloads the thumbnail of each new image, 1 to 3 KB, and rates it. It also keeps the 800 pixel version of about 20 images a day per webcam, which `/timelapse` uses once it has 6 of them, and asks USGS for the images until then. `/month` uses the webcam with the longest archive. `/activity` shows its images as they are. `/follow` skips black images.
 
 ## Running
 

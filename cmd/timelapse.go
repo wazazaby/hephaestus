@@ -8,7 +8,6 @@ import (
 	"image"
 	"image/color"
 	"image/color/palette"
-	"image/draw"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
@@ -22,9 +21,13 @@ import (
 	"time"
 
 	"github.com/wazazaby/ashcam-go"
+	"golang.org/x/image/draw"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/inconsolata"
+	"golang.org/x/image/math/fixed"
+	"golang.org/x/sync/errgroup"
 )
 
-// timelapse builds a GIF out of the images a webcam took in the last 24 hours.
 // kept lists the frames of the last day of a webcam, oldest first, and removes
 // the older ones.
 func kept(code string) []string {
@@ -41,9 +44,9 @@ func kept(code string) []string {
 }
 
 // timelapse animates the last 24 hours of a webcam: from the frames [bot.rate]
-// kept when it has been running long enough, from USGS otherwise.
+// kept when it has six of them, from USGS otherwise.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
-	if names := kept(w.Code); len(names) >= 12 {
+	if names := kept(w.Code); len(names) >= 6 {
 		pictures := make([][]byte, len(names))
 		for i, name := range names {
 			pictures[i], _ = os.ReadFile(name)
@@ -99,24 +102,23 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 
 	const days = 30
 	picked := make([]ashcam.Image, days)
-	slots := make(chan struct{}, 8)
-	var wg sync.WaitGroup
+	var g errgroup.Group
+	g.SetLimit(8)
 	for i := range days {
-		wg.Go(func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			at := midday.AddDate(0, 0, i+1-days)
-			// An empty range still takes the API two seconds to answer.
-			if at.Before(w.FirstImage) {
-				return
-			}
+		at := midday.AddDate(0, 0, i+1-days)
+		// An empty range still takes the API two seconds to answer.
+		if at.Before(w.FirstImage) {
+			continue
+		}
+		g.Go(func() error {
 			images, err := client.Images(ctx, w.Code, ashcam.ImageQuery{Since: at.Add(-3 * time.Hour), Until: at.Add(time.Hour), Limit: 1})
 			if err == nil && len(images) > 0 {
 				picked[i] = images[0]
 			}
+			return nil
 		})
 	}
-	wg.Wait()
+	g.Wait()
 	picked = slices.DeleteFunc(picked, func(i ashcam.Image) bool { return i.URL == "" })
 	if len(picked) < 2 {
 		return nil, fmt.Errorf("unable to find a month of images of %s", w.Code)
@@ -130,19 +132,37 @@ func monthlapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*b
 	return animation, nil
 }
 
-// detail is how much a pixel of a picture differs from the ones step pixels
-// away, 0 for a black picture: 8 pixels apart, fog is around 5 and a clear view
-// above 12.
-func detail(picture image.Image, step int) float64 {
-	gray := func(x, y int) int {
-		red, green, blue, _ := picture.At(x, y).RGBA()
-		return int((299*red + 587*green + 114*blue) / 1000 >> 8)
+// detail is how much a picture shows, 0 for a black one: fog is around 3 and
+// a clear view above 6. It is how much the pixels of the picture differ from
+// their neighbors once it is shrunk to the 150 pixels of a thumbnail, which
+// averages the noise of a dark image out.
+func detail(picture image.Image) float64 {
+	bounds := picture.Bounds()
+	var luma []uint8
+	var stride int
+	if decoded, ok := picture.(*image.YCbCr); ok {
+		luma, stride = decoded.Y, decoded.YStride
+	} else {
+		gray := image.NewGray(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+		draw.Draw(gray, gray.Rect, picture, bounds.Min, draw.Src)
+		luma, stride = gray.Pix, gray.Stride
+	}
+	block := max(bounds.Dx()/150, 1)
+	width, height := bounds.Dx()/block, bounds.Dy()/block
+	small := make([]int, width*height)
+	for i := range small {
+		for dy := range block {
+			row := luma[(i/width*block+dy)*stride+i%width*block:]
+			for dx := range block {
+				small[i] += int(row[dx])
+			}
+		}
+		small[i] /= block * block
 	}
 	var brightness, differences, pixels int
-	bounds := picture.Bounds()
-	for y := bounds.Min.Y; y < bounds.Max.Y-step; y += step {
-		for x := bounds.Min.X; x < bounds.Max.X-step; x += step {
-			here, right, below := gray(x, y), gray(x+step, y), gray(x, y+step)
+	for y := range height - 1 {
+		for x := range width - 1 {
+			here, right, below := small[y*width+x], small[y*width+x+1], small[(y+1)*width+x]
 			brightness += here
 			differences += max(here-right, right-here) + max(here-below, below-here)
 			pixels++
@@ -158,16 +178,15 @@ func detail(picture image.Image, step int) float64 {
 // fetch downloads images, eight at a time. One that fails is left empty.
 func fetch(ctx context.Context, client *ashcam.Client, images []ashcam.Image) [][]byte {
 	pictures := make([][]byte, len(images))
-	slots := make(chan struct{}, 8)
-	var wg sync.WaitGroup
+	var g errgroup.Group
+	g.SetLimit(8)
 	for i, img := range images {
-		wg.Go(func() {
-			slots <- struct{}{}
-			defer func() { <-slots }()
+		g.Go(func() error {
 			pictures[i], _ = client.Download(ctx, img.URL)
+			return nil
 		})
 	}
-	wg.Wait()
+	g.Wait()
 	return pictures
 }
 
@@ -182,20 +201,11 @@ func animate(pictures [][]byte, delay int) (*bytes.Buffer, error) {
 			if err != nil {
 				return
 			}
-			black[i] = detail(decoded, 8) == 0
-			// Every image the JPEG decoder returns has the typed accessors, which
-			// don't allocate a color per pixel.
-			src := decoded.(image.RGBA64Image)
-
-			bounds := src.Bounds()
+			black[i] = detail(decoded) == 0
+			bounds := decoded.Bounds()
 			width := min(bounds.Dx(), maxWidth)
-			height := bounds.Dy() * width / bounds.Dx()
-			scaled := image.NewRGBA(image.Rect(0, 0, width, height))
-			for y := range height {
-				for x := range width {
-					scaled.SetRGBA64(x, y, src.RGBA64At(bounds.Min.X+x*bounds.Dx()/width, bounds.Min.Y+y*bounds.Dy()/height))
-				}
-			}
+			scaled := image.NewRGBA(image.Rect(0, 0, width, bounds.Dy()*width/bounds.Dx()))
+			draw.ApproxBiLinear.Scale(scaled, scaled.Rect, decoded, bounds, draw.Src, nil)
 			frame := image.NewPaletted(scaled.Rect, palette.Plan9)
 			draw.FloydSteinberg.Draw(frame, frame.Rect, scaled, image.Point{})
 			frames[i] = frame
@@ -224,7 +234,7 @@ func animate(pictures [][]byte, delay int) (*bytes.Buffer, error) {
 		}
 	}
 	if len(out.Image) == 0 {
-		return nil, errors.New("unable to download any image")
+		return nil, errors.New("unable to read any image")
 	}
 	out.Delay[len(out.Delay)-1] = 200
 
@@ -242,12 +252,6 @@ var regions = map[string][4]float64{
 	"Alaska":   {-180, 50, -130, 63.5},
 	"The West": {-126, 32, -108, 50},
 	"Hawaii":   {-158.5, 18.3, -154.3, 21.5},
-}
-
-// digits are 3x5 bitmaps, the map has no font to label its volcanoes with.
-var digits = [10]string{
-	"111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
-	"111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111",
 }
 
 // volcanoMap draws the monitored volcanoes of a region on a USGS map, colored
@@ -283,7 +287,7 @@ func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, regi
 	// The most active volcanoes are drawn last, on top of the others.
 	volcanoes := slices.Clone(snap.volcanoes)
 	slices.SortStableFunc(volcanoes, byRank)
-	black, white := color.RGBA{A: 255}, color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{A: 255}
 	var legend []string
 	for _, v := range volcanoes {
 		info := snap.infos[v.VNum]
@@ -314,18 +318,11 @@ func volcanoMap(ctx context.Context, client *ashcam.Client, snap *snapshot, regi
 		}
 
 		legend = append(legend, fmt.Sprintf("**%d.** %s **%s**: %s", len(legend)+1, emoji, v.Name, v.status()))
-		// The number goes in a white box right of the dot, 3 pixels a bit.
+		// The number goes in a white box right of the dot.
 		label := strconv.Itoa(len(legend))
 		left, top := cx+radius+5, cy-9
-		draw.Draw(canvas, image.Rect(left-3, top-3, left+12*len(label)+1, top+18), image.NewUniform(white), image.Point{}, draw.Src)
-		for n, digit := range label {
-			for bit, set := range digits[digit-'0'] {
-				if set == '1' {
-					px, py := left+12*n+3*(bit%3), top+3*(bit/3)
-					draw.Draw(canvas, image.Rect(px, py, px+3, py+3), image.NewUniform(black), image.Point{}, draw.Src)
-				}
-			}
-		}
+		draw.Draw(canvas, image.Rect(left-3, top-3, left+8*len(label)+3, top+19), image.White, image.Point{}, draw.Src)
+		(&font.Drawer{Dst: canvas, Src: image.Black, Face: inconsolata.Bold8x16, Dot: fixed.P(left, top+13)}).DrawString(label)
 	}
 
 	var buf bytes.Buffer

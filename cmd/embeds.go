@@ -13,6 +13,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/wazazaby/ashcam-go"
+	xhtml "golang.org/x/net/html"
 )
 
 func colorOf(code string) (int, string) {
@@ -86,17 +87,12 @@ func statusEmbed(snap *snapshot) *discordgo.MessageEmbed {
 
 // digestEmbed sums the day up: who is elevated, what moved in the last 24
 // hours, and a view of the most active volcano that has a webcam.
-func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
-	embed := &discordgo.MessageEmbed{
-		Title:       "Volcano digest",
-		URL:         "https://volcanoes.usgs.gov/hans-public/",
-		Description: elevated(snap),
-		Color:       0xe67e22,
-		Timestamp:   time.Now().Format(time.RFC3339),
-	}
+func digestEmbed(snap *snapshot) *discordgo.MessageEmbed {
+	embed := statusEmbed(snap)
+	embed.Title, embed.Timestamp = "Volcano digest", time.Now().Format(time.RFC3339)
 
 	var recent []string
-	for _, n := range notices {
+	for _, n := range snap.notices {
 		if time.Since(time.Unix(n.SentUnix, 0)) < 24*time.Hour {
 			_, emoji := colorOf(n.ColorCode)
 			recent = append(recent, fmt.Sprintf("%s **%s**: [%s / %s](%s), <t:%d:R>", emoji, n.Name, n.AlertLevel, n.ColorCode, n.URL, n.SentUnix))
@@ -117,7 +113,7 @@ func digestEmbed(snap *snapshot, notices []vona) *discordgo.MessageEmbed {
 
 // eruptionEmbeds shows the volcanoes at ORANGE or RED, the most active first,
 // each with what its latest notice says and a live view when it has one.
-func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
+func eruptionEmbeds(snap *snapshot) []*discordgo.MessageEmbed {
 	var embeds []*discordgo.MessageEmbed
 	for _, v := range snap.erupting() {
 		color, emoji := colorOf(v.ColorCode)
@@ -127,9 +123,9 @@ func eruptionEmbeds(snap *snapshot, notices []vona) []*discordgo.MessageEmbed {
 			Description: fmt.Sprintf("Since <t:%d:R>.", v.SentUnix),
 			Color:       color,
 		}
-		if idx := slices.IndexFunc(notices, func(n vona) bool { return n.VNum == v.VNum }); idx >= 0 {
-			embed.Description = notices[idx].synopsis()
-			embed.Timestamp = time.Unix(notices[idx].SentUnix, 0).Format(time.RFC3339)
+		if n, ok := find(snap.notices, func(n vona) bool { return n.VNum == v.VNum }); ok {
+			embed.Description = n.synopsis()
+			embed.Timestamp = time.Unix(n.SentUnix, 0).Format(time.RFC3339)
 		}
 		if cams := snap.webcams[v.VNum]; len(cams) > 0 {
 			embed.Image = &discordgo.MessageEmbedImage{URL: cams[0].NewestImage.URL}
@@ -171,8 +167,8 @@ func threatEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	names := make(map[string][]string)
 	for _, info := range slices.SortedFunc(maps.Values(snap.infos), func(a, b volcanoInfo) int { return cmp.Compare(a.Name, b.Name) }) {
 		name := info.Name
-		if idx := slices.IndexFunc(snap.volcanoes, func(v volcano) bool { return v.VNum == info.VNum }); idx >= 0 && info.Threat == levels[0] {
-			_, emoji := colorOf(snap.volcanoes[idx].ColorCode)
+		if v, ok := find(snap.volcanoes, func(v volcano) bool { return v.VNum == info.VNum }); ok && info.Threat == levels[0] {
+			_, emoji := colorOf(v.ColorCode)
 			name = emoji + " " + name
 		}
 		names[info.Threat] = append(names[info.Threat], name)
@@ -197,7 +193,6 @@ func tallestEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	})
 	var lines []string
 	for i, info := range infos[:min(len(infos), 10)] {
-		// Some of the URLs HANS gives have a space, which ends a link.
 		lines = append(lines, fmt.Sprintf("**%d. [%s](%s)**, %.0f m, %s", i+1, info.Name, info.URL, info.Elevation, info.Region))
 	}
 	return &discordgo.MessageEmbed{
@@ -208,15 +203,15 @@ func tallestEmbed(snap *snapshot) *discordgo.MessageEmbed {
 }
 
 // historyEmbed lists the notices for aviation about a volcano, newest first.
-func historyEmbed(v volcano, info volcanoInfo, notices []vona) *discordgo.MessageEmbed {
+func historyEmbed(snap *snapshot, v volcano) *discordgo.MessageEmbed {
 	color, _ := colorOf(v.ColorCode)
 	embed := &discordgo.MessageEmbed{
 		Title: v.Name + " over the last year",
-		URL:   info.URL,
+		URL:   snap.infos[v.VNum].URL,
 		Color: color,
 	}
 
-	notices = slices.DeleteFunc(slices.Clone(notices), func(n vona) bool { return n.VNum != v.VNum })
+	notices := slices.DeleteFunc(slices.Clone(snap.notices), func(n vona) bool { return n.VNum != v.VNum })
 	if len(notices) == 0 {
 		embed.Description = "No notice in the last year, it is " + v.status() + "."
 		return embed
@@ -269,12 +264,8 @@ func sunEmbed(v volcano, w ashcam.Webcam) *discordgo.MessageEmbed {
 func alertEmbeds(old, snap *snapshot) []*discordgo.MessageEmbed {
 	var embeds []*discordgo.MessageEmbed
 	for _, v := range snap.volcanoes {
-		idx := slices.IndexFunc(old.volcanoes, func(o volcano) bool { return o.VNum == v.VNum })
-		if idx < 0 {
-			continue
-		}
-		was := old.volcanoes[idx]
-		if was.ColorCode == v.ColorCode && was.AlertLevel == v.AlertLevel {
+		was, ok := find(old.volcanoes, func(o volcano) bool { return o.VNum == v.VNum })
+		if !ok || was.ColorCode == v.ColorCode && was.AlertLevel == v.AlertLevel {
 			continue
 		}
 		color, emoji := colorOf(v.ColorCode)
@@ -292,10 +283,7 @@ func alertEmbeds(old, snap *snapshot) []*discordgo.MessageEmbed {
 	return embeds
 }
 
-var (
-	htmlTag    = regexp.MustCompile(`<[^>]*>`)
-	blankLines = regexp.MustCompile(`\n\s*\n`)
-)
+var blankLines = regexp.MustCompile(`\n\s*\n`)
 
 func noticeEmbed(ctx context.Context, v volcano) (*discordgo.MessageEmbed, error) {
 	notice, err := getJSON[struct {
@@ -314,12 +302,25 @@ func noticeEmbed(ctx context.Context, v volcano) (*discordgo.MessageEmbed, error
 	text := "This bulletin has no section about " + v.Name + ", follow the link for the full text."
 	for _, section := range notice.Sections {
 		if section.VNum == v.VNum {
-			summary := strings.NewReplacer(
-				"</p>", "\n\n", "<br>", "\n", "<br/>", "\n", "<li>", "- ", "</li>", "\n",
-				"<strong>", "**", "</strong>", "**", "<b>", "**", "</b>", "**",
-			).Replace(section.Summary)
-			summary = html.UnescapeString(htmlTag.ReplaceAllString(summary, ""))
-			summary = blankLines.ReplaceAllString(strings.ReplaceAll(summary, "\u00a0", " "), "\n\n")
+			// Discord shows Markdown, the summary is HTML.
+			var markdown strings.Builder
+			tokens := xhtml.NewTokenizer(strings.NewReader(section.Summary))
+			for kind := tokens.Next(); kind != xhtml.ErrorToken; kind = tokens.Next() {
+				name, _ := tokens.TagName()
+				switch tag, closing := string(name), kind == xhtml.EndTagToken; {
+				case kind == xhtml.TextToken:
+					markdown.Write(tokens.Text())
+				case tag == "b" || tag == "strong":
+					markdown.WriteString("**")
+				case tag == "br" || tag == "li" && closing:
+					markdown.WriteString("\n")
+				case tag == "p" && closing:
+					markdown.WriteString("\n\n")
+				case tag == "li":
+					markdown.WriteString("- ")
+				}
+			}
+			summary := blankLines.ReplaceAllString(strings.ReplaceAll(markdown.String(), "\u00a0", " "), "\n\n")
 			text = strings.TrimSpace("**" + html.UnescapeString(section.Synopsis) + "**\n\n" + strings.TrimSpace(summary))
 		}
 	}
@@ -342,20 +343,17 @@ func noticeEmbed(ctx context.Context, v volcano) (*discordgo.MessageEmbed, error
 func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 	var embeds []*discordgo.MessageEmbed
 	for _, w := range cams[:min(len(cams), 4)] {
-		embeds = append(embeds, &discordgo.MessageEmbed{
-			Title:     w.Name,
-			URL:       w.ExternalURL,
-			Color:     color,
-			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-			Timestamp: w.NewestImage.Time.Format(time.RFC3339),
-		})
+		embed := imageEmbed(w.Name, color, w.NewestImage)
+		embed.URL = w.ExternalURL
+		embeds = append(embeds, embed)
 	}
 	return embeds
 }
 
 // nearbyEmbed lists the webcams around a volcano, nearest first, whatever the
 // volcano they look at.
-func nearbyEmbed(v volcano, info volcanoInfo, near []ashcam.Webcam, radius float64, color int) *discordgo.MessageEmbed {
+func nearbyEmbed(v volcano, info volcanoInfo, near []ashcam.Webcam, radius float64) *discordgo.MessageEmbed {
+	color, _ := colorOf(v.ColorCode)
 	embed := &discordgo.MessageEmbed{
 		Title: fmt.Sprintf("Webcams within %.0f km of %s", radius, v.Name),
 		URL:   info.URL,
@@ -391,10 +389,11 @@ func nearbyEmbed(v volcano, info volcanoInfo, near []ashcam.Webcam, radius float
 	return embed
 }
 
-func followEmbed(name string, img ashcam.Image) *discordgo.MessageEmbed {
+// imageEmbed shows an image under a title, with when it was taken.
+func imageEmbed(title string, color int, img ashcam.Image) *discordgo.MessageEmbed {
 	return &discordgo.MessageEmbed{
-		Title:     name,
-		Color:     0x3498db,
+		Title:     title,
+		Color:     color,
 		Image:     &discordgo.MessageEmbedImage{URL: img.URL},
 		Timestamp: img.Time.Format(time.RFC3339),
 	}
@@ -407,12 +406,7 @@ func compareEmbeds(w ashcam.Webcam, color int) []*discordgo.MessageEmbed {
 			Color: color,
 			Image: &discordgo.MessageEmbedImage{URL: w.ClearImageURL},
 		},
-		{
-			Title:     w.Name + ", latest",
-			Color:     color,
-			Image:     &discordgo.MessageEmbedImage{URL: w.NewestImage.URL},
-			Timestamp: w.NewestImage.Time.Format(time.RFC3339),
-		},
+		imageEmbed(w.Name+", latest", color, w.NewestImage),
 	}
 }
 
@@ -427,12 +421,8 @@ func activityEmbeds(ctx context.Context, client *ashcam.Client, snap *snapshot) 
 
 	var embeds []*discordgo.MessageEmbed
 	for _, img := range images[:min(len(images), 4)] {
-		embeds = append(embeds, &discordgo.MessageEmbed{
-			Title:     cmp.Or(snap.names[img.WebcamCode], img.WebcamCode),
-			Color:     0xe74c3c,
-			Image:     &discordgo.MessageEmbedImage{URL: img.URL},
-			Timestamp: img.Time.Format(time.RFC3339),
-		})
+		w, _ := find(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == img.WebcamCode })
+		embeds = append(embeds, imageEmbed(cmp.Or(w.Name, img.WebcamCode), 0xe74c3c, img))
 	}
 	return embeds, nil
 }

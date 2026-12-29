@@ -14,6 +14,8 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,49 +67,33 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 		images = append(images, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d,"isNighttimeInd":%q}`, name, unix-int64(35-i)*600, night))
 	}
 
-	// striped is an image of that brightness, with stripes that wide and that
-	// much brighter.
-	striped := func(y, stripes uint8, wide int) string {
+	// gray is an image of that brightness, with one pixel in two that much brighter.
+	gray := func(y, stripes uint8) string {
 		var encoded bytes.Buffer
 		filled := image.NewRGBA(image.Rect(0, 0, 160, 120))
 		draw.Draw(filled, filled.Bounds(), image.NewUniform(color.Gray{y}), image.Point{}, draw.Src)
-		for x := 0; x < 160; x += 2 * wide {
-			draw.Draw(filled, image.Rect(x, 0, x+wide, 120), image.NewUniform(color.Gray{y + stripes}), image.Point{}, draw.Src)
+		for x := 0; x < 160; x += 2 {
+			draw.Draw(filled, image.Rect(x, 0, x+1, 120), image.NewUniform(color.Gray{y + stripes}), image.Point{}, draw.Src)
 		}
 		jpeg.Encode(&encoded, filled, &jpeg.Options{Quality: 100})
 		return encoded.String()
 	}
-	gray := func(y, stripes uint8) string { return striped(y, stripes, 8) }
-	// A thumbnail shows half the detail of its image.
-	thumb := func(y, stripes uint8) string { return striped(y, stripes/2, 1) }
+
+	lit, foggy, bright, dim := gray(minBrightness+3, 40), gray(minBrightness+3, 3), gray(minBrightness+3, 0), gray(minBrightness-50, 60)
+	// Newest first: too close to the newest image, dim, bright, foggy, bright, clear, and never looked at.
+	var past []string
+	for i, name := range []string{"clear", "dim", "bright", "foggy", "bright", "clear", "clear"} {
+		past = append(past, fmt.Sprintf(`{"imageUrl":"http://ashcam/%s.jpg","imageTimestamp":%d}`, name, unix-int64(1+3*i)*hour))
+	}
 
 	bodies := map[string]string{
-		"/c1.jpg":     gray(minBrightness+3, 40),
-		"/clear.jpg":  gray(minBrightness+3, 40),
-		"/foggy.jpg":  gray(minBrightness+3, 6),
-		"/bright.jpg": gray(minBrightness+3, 0),
-		"/dim.jpg":    gray(minBrightness-50, 60),
 		// The newest image of c1 is clear, the one of c2 and of c3 black.
-		"/thumb-c1.jpg":     thumb(minBrightness+3, 40),
-		"/thumb-c2.jpg":     thumb(minBrightness-50, 60),
-		"/thumb-c3.jpg":     thumb(minBrightness-50, 60),
-		"/thumb-clear.jpg":  thumb(minBrightness+3, 40),
-		"/thumb-foggy.jpg":  thumb(minBrightness+3, 6),
-		"/thumb-bright.jpg": thumb(minBrightness+3, 0),
-		"/thumb-dim.jpg":    thumb(minBrightness-50, 60),
-		"/medium-c1.jpg":    gray(minBrightness+3, 40),
-		// Newest first: too close to the newest image, dim, bright, foggy, bright, clear, and never looked at.
-		"/imageApi/webcam/c2/": `{"images":[` + strings.Join([]string{
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/dim.jpg","imageTimestamp":%d}`, unix-4*hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}`, unix-7*hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/foggy.jpg","imageTimestamp":%d}`, unix-10*hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}`, unix-13*hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-16*hour),
-			fmt.Sprintf(`{"imageUrl":"http://ashcam/clear.jpg","imageTimestamp":%d}`, unix-19*hour),
-		}, ",") + `]}`,
-		"/day.jpg":          picture.String(),
-		"/MapServer/export": basemap.String(),
+		"/c1.jpg": lit, "/thumb-c1.jpg": lit, "/medium-c1.jpg": lit, "/thumb-c2.jpg": dim, "/thumb-c3.jpg": dim,
+		"/clear.jpg": lit, "/thumb-clear.jpg": lit, "/foggy.jpg": foggy, "/thumb-foggy.jpg": foggy,
+		"/bright.jpg": bright, "/thumb-bright.jpg": bright, "/dim.jpg": dim, "/thumb-dim.jpg": dim,
+		"/imageApi/webcam/c2/": `{"images":[` + strings.Join(past, ",") + `]}`,
+		"/day.jpg":             picture.String(),
+		"/MapServer/export":    basemap.String(),
 		"/getMonitoredVolcanoes": marshal([]volcano{
 			{Name: "Zulu", VNum: "1", AlertLevel: "NORMAL", ColorCode: "GREEN"},
 			{Name: "Bravo", VNum: "2", AlertLevel: "ADVISORY", ColorCode: "YELLOW", NoticeURL: "http://n/2", SentUnix: unix - 2*hour},
@@ -144,9 +130,6 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 			webcam("b1", "2", 2*day, 9*day, "N", fmt.Sprintf(`,"currentImageUrl":"http://ashcam/now.jpg","latitude":19.5,"longitude":-155.3,
 				"suninfo":{"time_in_unixtime":%d,"civil_twilight_sunrise_unixtime":%d,"civil_twilight_sunset_unixtime":%d}`, unix, unix-3*hour, unix+7*hour)),
 		}, ",") + `]}`,
-		// Nothing clear here, fog still shows more than a flat image.
-		"/imageApi/webcam/b1/": fmt.Sprintf(`{"images":[{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d},{"imageUrl":"http://ashcam/foggy.jpg","imageTimestamp":%d},
-			{"imageUrl":"http://ashcam/bright.jpg","imageTimestamp":%d}]}`, unix-2*day-3*hour, unix-2*day-6*hour, unix-2*day-9*hour),
 		"/imageApi/webcam/c3/":  `{"images":[` + strings.Join(images, ",") + `]}`,
 		"/imageApi/webcam/quiz": `{"images":[]}`,
 		"/imageApi/webcam/c1/":  `{"images":[` + images[1] + `]}`,
@@ -252,7 +235,22 @@ func TestCommands(t *testing.T) {
 		t.Error("got no error for a 404")
 	}
 	at := func(format string, ago int64) string { return fmt.Sprintf(format, unix-ago) }
+	typed := func(kind discordgo.InteractionType, command, name string) *discordgo.InteractionCreate {
+		return &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+			Type: kind, ID: "id", AppID: "app", GuildID: "server", ChannelID: "here", Member: &discordgo.Member{User: &discordgo.User{ID: "ann"}},
+			Data: discordgo.ApplicationCommandInteractionData{Name: command, Options: []*discordgo.ApplicationCommandInteractionDataOption{
+				{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: name},
+			}},
+		}}
+	}
+	clicked := func(component string, values ...string) *discordgo.InteractionCreate {
+		i := typed(discordgo.InteractionMessageComponent, "", "")
+		i.Data = discordgo.MessageComponentInteractionData{CustomID: component, Values: values}
+		return i
+	}
+	// The webcams of the snapshot the commands read are sorted by what they show.
 	b.rate(ctx, snap)
+	sorted := b.sorted(snap)
 
 	// A command is written as it is typed: its name, then the volcano or the
 	// options it takes.
@@ -324,7 +322,7 @@ func TestCommands(t *testing.T) {
 			}
 			data.Options = append(data.Options, option)
 		}
-		r, err := b.answer(ctx, nil, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionApplicationCommand, GuildID: "server", Data: data}}, snap)
+		r, err := b.answer(ctx, nil, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionApplicationCommand, GuildID: "server", Data: data}}, sorted)
 		if err != nil {
 			t.Errorf("%s: %v", typed, err)
 		}
@@ -363,7 +361,7 @@ func TestCommands(t *testing.T) {
 		check(t, "timelapse of c3", reply{files: []*discordgo.File{{Name: "timelapse.gif", Reader: animation}}}, "timelapse.gif, 20 frames of (400,300)")
 	}
 
-	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{b.digest(snap)}},
+	check(t, "digest", reply{embeds: []*discordgo.MessageEmbed{b.digest(sorted)}},
 		"Volcano digest", "🔴 **Delta**", "**Notices in the last 24 hours**\n🟡 **Bravo**: [ADVISORY / YELLOW](http://vona/2)", "Seen from Cam [c1]", "http://ashcam/c1.jpg", "!vona/3")
 
 	// Charlie changed color, Delta level only, Bravo nothing, and the others are new.
@@ -398,8 +396,8 @@ func TestCommands(t *testing.T) {
 	if shows := b.sights["c2"].Best; shows[0].Detail < clear || shows[1].Detail <= 1 || shows[1].Detail >= clear || shows[2].Detail != 1 || shows[3].Detail != 0 {
 		t.Errorf("got %+v as what the images of c2 show", shows)
 	}
-	if shows := b.sights["c1"].Best; len(shows) != 1 || shows[0].Detail < 40 || shows[0].Detail > 44 {
-		t.Errorf("got %+v as what c1 shows, want its thumbnail rated like its image, 41", shows)
+	if shows := b.sights["c1"].Best; len(shows) != 1 || shows[0].Detail != clear {
+		t.Errorf("got %+v as what c1 shows, want clear and no more", shows)
 	}
 	c1, c2 := snap.webcams["3"][1], snap.webcams["3"][2]
 	if img, shows := b.daylight(snap.webcams["3"][0]); img.URL != "http://ashcam/c3.jpg" || shows != 0 {
@@ -481,6 +479,36 @@ func TestCommands(t *testing.T) {
 			t.Errorf("got a frame kept %v, %v after the last one", got, ago)
 		}
 	}
+	// A dark image is all noise, which is not detail: shapes are.
+	for name, want := range map[string]bool{"noise": false, "shapes": true} {
+		noisy := image.NewGray(image.Rect(5, 5, 1505, 1005))
+		for i := range noisy.Pix {
+			noisy.Pix[i] = uint8(100 + rand.IntN(60))
+			if name == "shapes" && i%noisy.Stride/50%2 == 0 {
+				noisy.Pix[i] = 250
+			}
+		}
+		var encoded bytes.Buffer
+		jpeg.Encode(&encoded, noisy.SubImage(noisy.Rect), nil)
+		decoded, _ := jpeg.Decode(&encoded)
+		for _, picture := range []image.Image{noisy, decoded} {
+			if shows := detail(picture); shows <= 1 || shows >= clear != want {
+				t.Errorf("got %v for %s in a %T, want clear %v", shows, name, picture, want)
+			}
+		}
+	}
+	// A picture is rated as its thumbnail: 300 pixels are averaged two by two,
+	// here into a quarter 100 darker, whose two edges are each 75 long.
+	quarter := image.NewGray(image.Rect(0, 0, 300, 300))
+	for i := range quarter.Pix {
+		quarter.Pix[i] = 200
+		if i%300 < 150 && i/300 < 150 {
+			quarter.Pix[i] = 100
+		}
+	}
+	if shows, want := detail(quarter), 1+2*75*100/(149.*149); math.Abs(shows-want) > 0.001 {
+		t.Errorf("got %v for a darker quarter, want %v", shows, want)
+	}
 	// The best image of the last day gives way as it gets older than a day.
 	seen := sight{Best: []rated{{URL: "old", Taken: time.Now().Add(-25 * time.Hour), Detail: 30}, {URL: "recent", Taken: time.Now().Add(-time.Hour), Detail: 4}}}
 	b.sights["c2"] = seen
@@ -523,10 +551,7 @@ func TestCommands(t *testing.T) {
 	if _, err := load(ended, b.client, nil); !strings.Contains(fmt.Sprint(err), "ended for the test") {
 		t.Errorf("got %v from a load with an ended context, want its cause", err)
 	}
-	interaction := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{Type: discordgo.InteractionApplicationCommand, Data: discordgo.ApplicationCommandInteractionData{
-		Name: "notice", Options: []*discordgo.ApplicationCommandInteractionDataOption{{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: "3"}},
-	}}}
-	if _, err := b.answer(ended, nil, interaction, snap); !strings.Contains(fmt.Sprint(err), "ended for the test") {
+	if _, err := b.answer(ended, nil, typed(discordgo.InteractionApplicationCommand, "notice", "3"), snap); !strings.Contains(fmt.Sprint(err), "ended for the test") {
 		t.Errorf("got %v from a command with an ended context, want its cause", err)
 	}
 
@@ -554,20 +579,7 @@ func TestCommands(t *testing.T) {
 	// What Discord sends goes through handle: a command is acknowledged, then answered.
 	d := &discord{}
 	s := d.session()
-	b.current.Store(snap)
-	typed := func(kind discordgo.InteractionType, command, name string) *discordgo.InteractionCreate {
-		return &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
-			Type: kind, ID: "id", AppID: "app", GuildID: "server", ChannelID: "here", Member: &discordgo.Member{User: &discordgo.User{ID: "ann"}},
-			Data: discordgo.ApplicationCommandInteractionData{Name: command, Options: []*discordgo.ApplicationCommandInteractionDataOption{
-				{Name: "name", Type: discordgo.ApplicationCommandOptionString, Value: name},
-			}},
-		}}
-	}
-	clicked := func(component string, values ...string) *discordgo.InteractionCreate {
-		i := typed(discordgo.InteractionMessageComponent, "", "")
-		i.Data = discordgo.MessageComponentInteractionData{CustomID: component, Values: values}
-		return i
-	}
+	b.current.Store(sorted)
 	// Discord sends the type of an answer as a number: 4 is a message, 5 an
 	// acknowledged command, 6 an acknowledged click, 7 an updated message, 8 suggestions.
 	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommandAutocomplete, "volcano", "L"))
@@ -581,9 +593,7 @@ func TestCommands(t *testing.T) {
 	d.wants(t, "a command without a volcano", `app: |Elevated volcanoes`, `id: {"type":5}`)
 
 	usgsClient := b.client
-	b.client = ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("usgs is down")
-	})}))
+	b.client = down
 	b.handle(ctx, s, typed(discordgo.InteractionApplicationCommand, "activity", ""))
 	d.wants(t, "a command USGS fails", `app: |USGS is not answering right now`, `id: {"type":5}`)
 	b.client = usgsClient
@@ -638,7 +648,7 @@ func TestCommands(t *testing.T) {
 	}
 	decoded, _ := jpeg.Decode(drawn)
 	// The dot of Delta, the box of its number, the dot of Zulu, and nothing.
-	for at, want := range map[image.Point][3]int{{1, 1}: {231, 76, 60}, {24, 7}: {255, 255, 255}, {500, 1}: {46, 204, 113}, {300, 300}: {}} {
+	for at, want := range map[image.Point][3]int{{1, 1}: {231, 76, 60}, {22, 7}: {255, 255, 255}, {500, 1}: {46, 204, 113}, {300, 300}: {}} {
 		r, g, b, _ := decoded.At(at.X, at.Y).RGBA()
 		for i, got := range [3]int{int(r >> 8), int(g >> 8), int(b >> 8)} {
 			if got < want[i]-60 || got > want[i]+60 {
@@ -713,8 +723,8 @@ func TestLoops(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.current.Store(snap)
 		b.rate(t.Context(), snap)
+		b.current.Store(b.sorted(snap))
 		return b, &discord{}, snap
 	}
 	loops := map[string]func(*testing.T){
@@ -723,12 +733,18 @@ func TestLoops(t *testing.T) {
 			s := d.session()
 			here := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{GuildID: "server", ChannelID: "here"}}
 			c1 := slices.IndexFunc(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == "c1" })
-			// publish gives c1 a new image, as a reload of the volcanoes does.
-			publish := func(id int, name string) {
+			// publish gives c1 a new image that shows that much, as a reload of the
+			// volcanoes does, then rates it.
+			publish := func(id int, name string, shows float64) {
 				next := *snap
 				next.catalog = slices.Clone(snap.catalog)
 				next.catalog[c1].NewestImage = ashcam.Image{ID: id, URL: "http://ashcam/" + name + ".jpg"}
 				b.current.Store(&next)
+				time.Sleep(80 * time.Second)
+				d.wants(t, "with an image not rated yet")
+				b.mu.Lock()
+				b.sights["c1"] = sight{Newest: next.catalog[c1].NewestImage.URL, Best: []rated{{Detail: shows}}}
+				b.mu.Unlock()
 			}
 
 			if got := b.setFollow(t.Context(), s, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{}}, &snap.catalog[c1], 30); got != "Following only works in a server." {
@@ -752,15 +768,15 @@ func TestLoops(t *testing.T) {
 
 			time.Sleep(90 * time.Second)
 			d.wants(t, "without a new image")
-			publish(2, "clear")
+			publish(2, "clear", clear)
 			time.Sleep(time.Minute)
 			d.wants(t, "with a new image", "here: |Cam [c1]|http://ashcam/clear.jpg")
-			publish(3, "foggy")
+			publish(3, "foggy", 3)
 			time.Sleep(10 * time.Minute)
 			d.wants(t, "with a new image too soon")
 			time.Sleep(25 * time.Minute)
 			d.wants(t, "30 minutes after the last one", "here: |http://ashcam/foggy.jpg")
-			publish(4, "dim")
+			publish(4, "dim", 0)
 			time.Sleep(40 * time.Minute)
 			d.wants(t, "with a black image")
 
@@ -769,7 +785,7 @@ func TestLoops(t *testing.T) {
 				t.Errorf("got %q and %+v for another follow", got, b.follows)
 			}
 			d.wants(t, "following another", "here: |Cam [c2]")
-			publish(5, "clear")
+			publish(5, "clear", clear)
 			time.Sleep(40 * time.Minute)
 			d.wants(t, "with a new image of the webcam followed before")
 
@@ -782,13 +798,11 @@ func TestLoops(t *testing.T) {
 		},
 		"digest": func(t *testing.T) {
 			b, d, _ := start(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
 			b.digests = map[string]digest{
 				"server": {Channel: "digest", Hour: 1}, "refused": {Channel: "nope", Hour: 1},
 				"later": {Channel: "later", Hour: 3}, "done": {Channel: "done", Hour: 1, Day: "2000-01-01"},
 			}
-			go b.postDigests(ctx, d.session())
+			go b.postDigests(t.Context(), d.session())
 
 			time.Sleep(59*time.Minute + 30*time.Second)
 			d.wants(t, "before the hour")
@@ -812,8 +826,6 @@ func TestLoops(t *testing.T) {
 		},
 		"alerts": func(t *testing.T) {
 			b, d, snap := start(t)
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
 			b.alertChannels = map[string]string{"server": "alerts", "other": "nope"}
 			var down atomic.Bool
 			up := httpClient.Transport
@@ -827,7 +839,7 @@ func TestLoops(t *testing.T) {
 			b.current.Store(&snapshot{infos: snap.infos, volcanoes: []volcano{
 				{VNum: "3", AlertLevel: "ADVISORY", ColorCode: "YELLOW"}, snap.volcanoes[1], {VNum: "4", AlertLevel: "WATCH", ColorCode: "RED"},
 			}})
-			go b.watch(ctx, d.session())
+			go b.watch(t.Context(), d.session())
 
 			time.Sleep(4 * time.Minute)
 			d.wants(t, "before a reload")
