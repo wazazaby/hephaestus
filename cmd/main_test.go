@@ -111,16 +111,19 @@ func usgs(t *testing.T, unix int64) *ashcam.Client {
 			{VNum: "9", Name: "Unmonitored", ElevationMeters: 6000, Threat: "Very High Threat"},
 		}),
 		"/getVonasWithinLastYear": marshal([]hans.VONA{
-			{VNum: "3", Name: "Charlie", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "AVO Charlie YELLOW/ADVISORY - " + strings.Repeat("é", 250), URL: "http://vona/3a", Sent: hans.Time{Time: time.Unix(unix-9*day, 0)}},
-			{VNum: "3", Name: "Charlie", AlertLevel: "WATCH", ColorCode: "ORANGE", Synopsis: "AVO Charlie ORANGE/WATCH - Lava flows.", URL: "http://vona/3b", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
+			{VNum: "3", Name: "Charlie", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "AVO Charlie YELLOW/ADVISORY - " + strings.Repeat("é", 250), URL: "http://vona/3a", ID: "3a", Sent: hans.Time{Time: time.Unix(unix-9*day, 0)}},
+			{VNum: "3", Name: "Charlie", AlertLevel: "WATCH", ColorCode: "ORANGE", Synopsis: "AVO Charlie ORANGE/WATCH - Lava flows.", URL: "http://vona/3b", ID: "3b", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
 			{VNum: "2", Name: "Bravo", AlertLevel: "ADVISORY", ColorCode: "YELLOW", Synopsis: "HVO Bravo YELLOW/ADVISORY - Unrest.", URL: "http://vona/2", Sent: hans.Time{Time: time.Unix(unix-2*hour, 0)}},
 		}),
 		"/getRecentNotices": marshal([]hans.Notice{
-			{Volcanoes: "Charlie", Type: "Weekly Update", Observatory: "AVO", URL: "http://b/old", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
-			{Volcanoes: "Bravo", Type: "Daily Update", Observatory: "HVO", URL: "http://b/new", Sent: hans.Time{Time: time.Unix(unix-hour, 0)}},
+			{ID: "old", Volcanoes: "Charlie" + strings.Repeat("é", 100), Type: "Weekly Update", Observatory: "AVO", URL: "http://b/old", Sent: hans.Time{Time: time.Unix(unix-3*day, 0)}},
+			{ID: "new", Volcanoes: "Bravo", Type: "Daily Update", Observatory: "HVO", URL: "http://b/new", Sent: hans.Time{Time: time.Unix(unix-hour, 0)}},
 		}),
-		"/newestForVolcano/3": `{"noticeTitle":"AVO Weekly","noticeSections":[{"vnum":"9","synopsis":"Not it","summary":"other"},
-			{"vnum":"3","synopsis":"Lava &amp; ash","summary":"<p>Line one<br>two</p><ul><li><b>bold</b>&nbsp;item</li></ul>"}]}`,
+		"/newestForVolcano/3": `{"noticeTitle":"AVO Weekly","noticeId":"weekly","noticeHighestColorCode":"RED","sent_unixtime":86400,"noticeSections":[{"vnum":"9","synopsis":"Not it","summary":"other"},
+			{"vnum":"3","colorCode":"YELLOW","synopsis":"Lava &amp; ash","summary":"<p>Line one<br>two</p><ul><li><b>bold</b>&nbsp;item</li></ul>"}]}`,
+		"/getNotice/old": `{"notice_title":"AVO Weekly","notice_identifier":"old","highest_color_code":"ORANGE","sent_unixtime":86400,"notice_sections":[
+			{"vnum":"9","colorCode":"GREEN","synopsis":"Other","summary":"<p>Quiet.</p>"},{"vnum":"3","colorCode":"YELLOW","synopsis":"Charlie","summary":"<p>Lava.</p>"}]}`,
+		"/getNotice/empty": `{"notice_title":"HVO Statement","notice_identifier":"empty","notice_sections":[]}`,
 		// Charlie has three fresh webcams, Bravo a stale one that knows its sun.
 		"/webcamApi/webcams": `{"webcams":[` + strings.Join([]string{
 			webcam("c1", "3", hour, 9*day+12*hour, "N", ""),
@@ -261,21 +264,23 @@ func TestCommands(t *testing.T) {
 		"volcano nope": {"I don't know that volcano"},
 		"random":       {"Charlie"},
 		// The webcams with a clear image come first, the black one last.
-		"webcam CHARLIE":      {"Cam [c1]", "http://ashcam/c1.jpg", "Cam [c2]", "Cam [c3]", "!Cam [b1]"},
-		"webcam 2":            {"I have nothing to show for Bravo here"},
-		"webcams 3":           {"Cam [c1]", "!Cam [c3]\n", "Pick a webcam", `"value":"c1"`, `"default":true`, `"value":"c2"`, `"default":false`, `"value":"c3"`},
-		"compare 3":           {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
-		"compare 2":           {"I have nothing to show for Bravo here"},
-		"timelapse 3":         {"Cam [c1]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 1 frames of (400,300)"},
-		"month 3":             {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
-		"notice 3":            {"Charlie\nhttp://n/3\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
-		"notice 5":            {"I have nothing to show for Alpha here"},
-		"history 5":           {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN."},
-		"activity":            {"gone", "http://ashcam/newer.jpg", "Cam [c1]", "http://ashcam/older.jpg"},
-		"quiz":                {"Too few volcanoes have a recent image"},
-		"leaderboard":         {"**Quiz leaderboard**\n🥇 <@bob>: 4 right out of 4\n🥈 <@cy>: 2 right out of 3\n🥉 <@ann>: 2 right out of 5\n4. <@dan>: 0 right out of 1", "!dee"},
-		"tallest":             {"**1. [Unmonitored]()**, 6000 m", "**2. [Delta](http://v/delta%204)**, 5000 m", "**3. [Alpha]", "**4. [Bravo]", "**6. [Zulu]"},
-		"bulletins":           {"Observatory bulletins, last 7 days", at("<t:%d:f> **[Daily Update](http://b/new)**, HVO\nBravo\n\n", hour), "**[Weekly Update](http://b/old)**, AVO\nCharlie"},
+		"webcam CHARLIE": {"Cam [c1]", "http://ashcam/c1.jpg", "Cam [c2]", "Cam [c3]", "!Cam [b1]"},
+		"webcam 2":       {"I have nothing to show for Bravo here"},
+		"webcams 3":      {"Cam [c1]", "!Cam [c3]\n", "Pick a webcam", `"value":"c1"`, `"default":true`, `"value":"c2"`, `"default":false`, `"value":"c3"`},
+		"compare 3":      {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
+		"compare 2":      {"I have nothing to show for Bravo here"},
+		"timelapse 3":    {"Cam [c1]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 1 frames of (400,300)"},
+		"month 3":        {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 10 frames of (400,300)"},
+		"notice 3":       {"Charlie\nhttps://volcanoes.usgs.gov/hans-public/notice/weekly\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
+		"notice 5":       {"I have nothing to show for Alpha here"},
+		"history 5":      {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN.", "\nnull"},
+		"activity":       {"gone", "http://ashcam/newer.jpg", "Cam [c1]", "http://ashcam/older.jpg"},
+		"quiz":           {"Too few volcanoes have a recent image"},
+		"leaderboard":    {"**Quiz leaderboard**\n🥇 <@bob>: 4 right out of 4\n🥈 <@cy>: 2 right out of 3\n🥉 <@ann>: 2 right out of 5\n4. <@dan>: 0 right out of 1", "!dee"},
+		"tallest":        {"**1. [Unmonitored]()**, 6000 m", "**2. [Delta](http://v/delta%204)**, 5000 m", "**3. [Alpha]", "**4. [Bravo]", "**6. [Zulu]"},
+		"bulletins": {"Observatory bulletins, last 7 days", at("<t:%d:f> **[Daily Update](http://b/new)**, HVO\nBravo\n\n", hour), "**[Weekly Update](http://b/old)**, AVO\nCharlie" + strings.Repeat("é", 100),
+			`"custom_id":"notice:","placeholder":"Read one in full"`, `"label":"` + time.Unix(unix-hour, 0).UTC().Format("Jan 2") + `, Daily Update, HVO","value":"new","description":"Bravo"`,
+			`, Weekly Update, AVO","value":"old","description":"Charlie` + strings.Repeat("é", 93) + `","default"`},
 		"bulletins days=1":    {"last 1 days", "Daily Update", "!Weekly Update"},
 		"map":                 {"Monitored volcanoes, Hawaii", "**1.** 🟡 **Bravo**: [ADVISORY / YELLOW]", "**2.** 🔴 **Delta**", "!Charlie", "map.jpg"},
 		"map region=Alaska":   {"Monitored volcanoes, Alaska", "**1.** 🟠 **Charlie**", "!Delta"},
@@ -295,7 +300,8 @@ func TestCommands(t *testing.T) {
 		},
 		"history 3": {
 			"Charlie over the last year", at("🟠 <t:%d:D> **[WATCH / ORANGE](http://vona/3b)**\nLava flows.\n\n🟡", 3*day),
-			"\n" + strings.Repeat("é", 200) + "…\n", "2 notices for aviation in the last year, the 2 newest shown", "!Unrest",
+			"\n" + strings.Repeat("é", 200) + "…\n", "2 notices for aviation in the last year, the 2 newest shown", "!Unrest", `"custom_id":"notice:3"`,
+			`"label":"` + time.Unix(unix-3*day, 0).UTC().Format("Jan 2, 2006") + `, WATCH / ORANGE","value":"3b"`, `, ADVISORY / YELLOW","value":"3a"`,
 		},
 		"sun 2": {
 			"The sun at Bravo", "☀️ It is day at Bravo.", at("Next sunrise: <t:%d:t>", -21*hour), at("Next sunset: <t:%d:t>", -7*hour),
@@ -347,6 +353,49 @@ func TestCommands(t *testing.T) {
 			check(t, "quiz", r, `"label":"`+v.Name+`"`, `"custom_id":"quiz:`+answer+":"+v.VNum+`"`)
 		}
 	}
+
+	// A kept frame spares the quiz a download: the newest clear one of the
+	// webcam is shown, or the one that shows the most, even with USGS down.
+	framed := &snapshot{volcanoes: snap.volcanoes[:4], webcams: map[string][]ashcam.Webcam{}}
+	for i, v := range framed.volcanoes {
+		framed.webcams[v.VNum] = []ashcam.Webcam{{Code: fmt.Sprint("framed", i)}}
+	}
+	kinds := map[string][]byte{"broken": []byte("not a JPEG")}
+	for _, kind := range []string{"clear", "foggy"} {
+		kinds[kind], _ = b.client.Download(ctx, "http://ashcam/"+kind+".jpg")
+	}
+	offline := ashcam.NewClient(ashcam.WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("usgs is down")
+	})}))
+	for want, frames := range map[float64][]string{clarity.Clear: {"clear", "foggy", "broken"}, 3: {"foggy", "broken"}, 0: {"broken"}} {
+		os.RemoveAll(filepath.Join(framesDir, "framed2"))
+		for i, kind := range frames {
+			dir := filepath.Join(framesDir, "framed2")
+			os.MkdirAll(dir, 0o755)
+			os.WriteFile(filepath.Join(dir, at("%d.jpg", int64(len(frames)-i)*hour)), kinds[kind], 0o600)
+		}
+		if picture, shows := clearest("framed2"); shows > 0 != (picture != nil) || want == clarity.Clear != (shows >= clarity.Clear) || want == 3 != (shows > 1 && shows < clarity.Clear) {
+			t.Errorf("got %v for the frames %v, want around %v", shows, frames, want)
+		}
+		usgsClient := b.client
+		b.client = offline
+		r, err := b.quiz(ctx, framed)
+		b.client = usgsClient
+		if want == 0 {
+			if err == nil {
+				t.Error("got a quiz without a frame nor USGS")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shown, err := jpeg.Decode(r.files[0].Reader); err != nil || shown.Bounds() != image.Rect(0, 0, 160, 104) {
+			t.Errorf("got a quiz image that is not 160 by 104, error %v", err)
+		}
+		check(t, "quiz from a frame", r, "attachment://quiz.jpg", `"custom_id":"quiz:`+framed.volcanoes[2].VNum+":")
+	}
+	os.RemoveAll(filepath.Join(framesDir, "framed2"))
 
 	// The 35 images of the last day of c3 are sampled down.
 	if animation, err := timelapse(ctx, b.client, snap.webcams["3"][0]); err != nil {
@@ -443,6 +492,23 @@ func TestCommands(t *testing.T) {
 	slices.Sort(asked)
 	if asked = slices.Compact(asked); !slices.Equal(asked, []string{"/medium-c2.jpg", "/thumb-clear.jpg", "/thumb-foggy.jpg"}) {
 		t.Errorf("asked USGS for %v, want the thumbnails of the new images and a frame of c2", asked)
+	}
+	httpClient.Transport = usgsUp
+	// An image USGS fails once is rated on the second try, one it fails twice
+	// is left for the next time. The client asks three times by itself.
+	for fails, rated := range map[int]bool{3: true, 6: false} {
+		left := fails
+		httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if left--; left >= 0 {
+				return nil, errors.New("usgs hangs")
+			}
+			return usgsUp.RoundTrip(r)
+		})
+		code := fmt.Sprint("hangs", fails)
+		b.rate(ctx, &snapshot{webcams: map[string][]ashcam.Webcam{"9": {{Code: code, CurrentThumbImageURL: "http://ashcam/thumb-clear.jpg", NewestImage: ashcam.Image{URL: "now", Time: time.Now()}}}}})
+		if _, ok := b.sights[code]; ok != rated {
+			t.Errorf("got a webcam rated %v after %d requests failed, want %v", ok, fails, rated)
+		}
 	}
 	httpClient.Transport = usgsUp
 	// A webcam whose last day can't be listed is left for the next time.
@@ -566,6 +632,15 @@ func TestCommands(t *testing.T) {
 	d.wants(t, "a webcam picked", `app: |"title":"Cam [c2]"|"value":"c2","description":"","default":true`, `id: {"type":6}`)
 	b.handle(ctx, s, clicked("webcam", "gone"))
 	d.wants(t, "a webcam that is gone picked")
+
+	b.handle(ctx, s, clicked("notice:3", "old"))
+	d.wants(t, "a notice picked for a volcano", `app: |"title":"Charlie"|https://volcanoes.usgs.gov/hans-public/notice/old|**Charlie**\n\nLava.|"color":15844367|1970-01-02|AVO Weekly|!Quiet`, `id: {"type":5}`)
+	b.handle(ctx, s, clicked("notice:", "old"))
+	d.wants(t, "a bulletin picked", `app: |"title":"AVO Weekly"|**Other**\n\nQuiet.\n\n**Charlie**\n\nLava.|"color":15105570`, `id: {"type":5}`)
+	b.handle(ctx, s, clicked("notice:", "empty"))
+	d.wants(t, "a bulletin without a section", `app: |"title":"HVO Statement"|no section about a volcano, follow the link`, `id: {"type":5}`)
+	b.handle(ctx, s, clicked("notice:3", "gone"))
+	d.wants(t, "a notice USGS does not have", `app: |USGS is not answering right now|!embeds":[{`, `id: {"type":5}`)
 
 	b.handle(ctx, s, clicked("quiz:3:3"))
 	d.wants(t, "a right quiz answer", `id: |"type":7|It was Charlie|http://v/3|got it right|attachment://quiz.jpg|"components":[]`)

@@ -13,8 +13,8 @@ A Discord bot about US volcanoes. Webcam images come from the USGS Ashcam API th
 | `/status` | the volcanoes above the normal alert level |
 | `/eruptions` | the volcanoes at ORANGE or RED, with their latest notice and a webcam view |
 | `/notice name` | the latest observatory bulletin about a volcano |
-| `/history name` | its notices for aviation over the last year, the 10 newest |
-| `/bulletins [days]` | what the observatories sent in the last days, 7 by default, 30 at most |
+| `/history name` | its notices for aviation over the last year, the 10 newest, with a menu to read one in full |
+| `/bulletins [days]` | what the observatories sent in the last days, 7 by default, 30 at most, with a menu to read one in full |
 | `/activity` | images USGS flagged as volcanic activity in the last 30 days |
 | `/webcam name` | the images of up to four webcams |
 | `/webcams name` | one webcam, picked from a menu |
@@ -42,7 +42,7 @@ These need the Manage Server permission:
 
 A night image is black and a foggy one shows nothing, so the bot measures the brightness and detail of an image and shows the clearest one a webcam took in the last 24 hours. When a volcano has several webcams, the one with the clearest image is used.
 
-No command waits for that: every 5 minutes the bot downloads the thumbnail of each new image, 1 to 3 KB, and rates it. It also keeps the 800 pixel version of about 20 images a day per webcam, which `/timelapse` uses once it has 6 of them, and asks USGS for the images until then. `/month` uses the webcam with the longest archive. `/activity` shows its images as they are. `/follow` skips black images.
+No command waits for that: every 5 minutes the bot downloads the thumbnail of each new image, 1 to 3 KB, and rates it, with a second try for the ones USGS fails. It also keeps the 800 pixel version of about 20 images a day per webcam, which `/timelapse` uses once it has 6 of them, and asks USGS for the images until then. `/quiz` shows one of these too. `/month` uses the webcam with the longest archive. `/activity` shows its images as they are. `/follow` skips black images.
 
 ## Running
 

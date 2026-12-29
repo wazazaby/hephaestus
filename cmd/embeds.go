@@ -137,8 +137,9 @@ func eruptionEmbeds(snap *snapshot) []*discordgo.MessageEmbed {
 	return embeds
 }
 
-// bulletinsEmbed lists what the observatories sent in the last days, newest first.
-func bulletinsEmbed(bulletins []hans.Notice, days int64) *discordgo.MessageEmbed {
+// bulletinsEmbed lists what the observatories sent in the last days, newest
+// first, with a menu to read one.
+func bulletinsEmbed(bulletins []hans.Notice, days int64) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
 	embed := &discordgo.MessageEmbed{
 		Title: fmt.Sprintf("Observatory bulletins, last %d days", days),
 		URL:   "https://volcanoes.usgs.gov/hans-public/",
@@ -151,14 +152,22 @@ func bulletinsEmbed(bulletins []hans.Notice, days int64) *discordgo.MessageEmbed
 	slices.SortFunc(bulletins, func(a, b hans.Notice) int { return b.Sent.Compare(a.Sent.Time) })
 	const maxLines = 15
 	var lines []string
+	var options []discordgo.SelectMenuOption
 	for _, b := range bulletins[:min(len(bulletins), maxLines)] {
 		lines = append(lines, fmt.Sprintf("<t:%d:f> **[%s](%s)**, %s\n%s", b.Sent.Unix(), b.Type, b.URL, b.Observatory, b.Volcanoes))
+		// Discord refuses a description over 100 characters.
+		about := []rune(b.Volcanoes)
+		options = append(options, discordgo.SelectMenuOption{
+			Label:       b.Sent.UTC().Format("Jan 2") + ", " + b.Type + ", " + b.Observatory,
+			Description: string(about[:min(len(about), 100)]),
+			Value:       b.ID,
+		})
 	}
 	if more := len(bulletins) - maxLines; more > 0 {
 		lines = append(lines, fmt.Sprintf("and %d more.", more))
 	}
 	embed.Description = cmp.Or(strings.Join(lines, "\n\n"), "No observatory sent anything.")
-	return embed
+	return embed, noticeMenu("", options)
 }
 
 // threatEmbed ranks the US volcanoes by the threat USGS assessed for them,
@@ -203,8 +212,9 @@ func tallestEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	}
 }
 
-// historyEmbed lists the notices for aviation about a volcano, newest first.
-func historyEmbed(snap *snapshot, v hans.Volcano) *discordgo.MessageEmbed {
+// historyEmbed lists the notices for aviation about a volcano, newest first,
+// with a menu to read one.
+func historyEmbed(snap *snapshot, v hans.Volcano) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
 	color, _ := colorOf(v.ColorCode)
 	embed := &discordgo.MessageEmbed{
 		Title: v.Name + " over the last year",
@@ -215,17 +225,22 @@ func historyEmbed(snap *snapshot, v hans.Volcano) *discordgo.MessageEmbed {
 	notices := slices.DeleteFunc(slices.Clone(snap.notices), func(n hans.VONA) bool { return n.VNum != v.VNum })
 	if len(notices) == 0 {
 		embed.Description = "No notice in the last year, it is " + status(v) + "."
-		return embed
+		return embed, nil
 	}
 	const maxLines = 10
 	var lines []string
+	var options []discordgo.SelectMenuOption
 	for _, n := range notices[:min(len(notices), maxLines)] {
 		_, emoji := colorOf(n.ColorCode)
 		lines = append(lines, fmt.Sprintf("%s <t:%d:D> **[%s / %s](%s)**\n%s", emoji, n.Sent.Unix(), n.AlertLevel, n.ColorCode, n.URL, synopsis(n)))
+		options = append(options, discordgo.SelectMenuOption{
+			Label: fmt.Sprintf("%s, %s / %s", n.Sent.UTC().Format("Jan 2, 2006"), n.AlertLevel, n.ColorCode),
+			Value: n.ID,
+		})
 	}
 	embed.Description = strings.Join(lines, "\n\n")
 	embed.Footer = &discordgo.MessageEmbedFooter{Text: fmt.Sprintf("%d notices for aviation in the last year, the %d newest shown", len(notices), len(lines))}
-	return embed
+	return embed, noticeMenu(v.VNum, options)
 }
 
 // sunEmbed tells when the sun rises and sets at a volcano, from one of its webcams.
@@ -286,52 +301,56 @@ func alertEmbeds(old, snap *snapshot) []*discordgo.MessageEmbed {
 
 var blankLines = regexp.MustCompile(`\n\s*\n`)
 
-func noticeEmbed(ctx context.Context, client *hans.Client, v hans.Volcano) (*discordgo.MessageEmbed, error) {
-	notice, err := client.NewestNotice(ctx, v.VNum)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get notice, err: %w", err)
-	}
-
+// noticeEmbed shows what a notice says about a volcano, or all it says when
+// the volcano is not one.
+func noticeEmbed(notice hans.FullNotice, v hans.Volcano) *discordgo.MessageEmbed {
 	// A bulletin covers every volcano of its observatory, one section each.
-	text := "This bulletin has no section about " + v.Name + ", follow the link for the full text."
+	var texts []string
+	code := notice.HighestColorCode
 	for _, section := range notice.Sections {
-		if section.VNum == v.VNum {
-			// Discord shows Markdown, the summary is HTML.
-			var markdown strings.Builder
-			tokens := xhtml.NewTokenizer(strings.NewReader(section.Summary))
-			for kind := tokens.Next(); kind != xhtml.ErrorToken; kind = tokens.Next() {
-				name, _ := tokens.TagName()
-				switch tag, closing := string(name), kind == xhtml.EndTagToken; {
-				case kind == xhtml.TextToken:
-					markdown.Write(tokens.Text())
-				case tag == "b" || tag == "strong":
-					markdown.WriteString("**")
-				case tag == "br" || tag == "li" && closing:
-					markdown.WriteString("\n")
-				case tag == "p" && closing:
-					markdown.WriteString("\n\n")
-				case tag == "li":
-					markdown.WriteString("- ")
-				}
+		if v.VNum != "" && section.VNum != v.VNum {
+			continue
+		}
+		// Discord shows Markdown, the summary is HTML.
+		var markdown strings.Builder
+		tokens := xhtml.NewTokenizer(strings.NewReader(section.Summary))
+		for kind := tokens.Next(); kind != xhtml.ErrorToken; kind = tokens.Next() {
+			name, _ := tokens.TagName()
+			switch tag, closing := string(name), kind == xhtml.EndTagToken; {
+			case kind == xhtml.TextToken:
+				markdown.Write(tokens.Text())
+			case tag == "b" || tag == "strong":
+				markdown.WriteString("**")
+			case tag == "br" || tag == "li" && closing:
+				markdown.WriteString("\n")
+			case tag == "p" && closing:
+				markdown.WriteString("\n\n")
+			case tag == "li":
+				markdown.WriteString("- ")
 			}
-			summary := blankLines.ReplaceAllString(strings.ReplaceAll(markdown.String(), "\u00a0", " "), "\n\n")
-			text = strings.TrimSpace("**" + html.UnescapeString(section.Synopsis) + "**\n\n" + strings.TrimSpace(summary))
+		}
+		summary := blankLines.ReplaceAllString(strings.ReplaceAll(markdown.String(), "\u00a0", " "), "\n\n")
+		texts = append(texts, strings.TrimSpace("**"+html.UnescapeString(section.Synopsis)+"**\n\n"+strings.TrimSpace(summary)))
+		if v.VNum != "" {
+			code = section.ColorCode
 		}
 	}
+	text := cmp.Or(strings.Join(texts, "\n\n"), "This bulletin has no section about "+cmp.Or(v.Name, "a volcano")+", follow the link for the full text.")
 	// Discord refuses a description over 4096 characters.
 	if runes := []rune(text); len(runes) > 3500 {
 		text = string(runes[:3500]) + "…"
 	}
 
-	color, _ := colorOf(v.ColorCode)
+	color, _ := colorOf(code)
 	return &discordgo.MessageEmbed{
-		Title:       v.Name,
-		URL:         v.NoticeURL,
+		Title: cmp.Or(v.Name, notice.Title),
+		// The newest notice of a volcano comes with a link that is not its public page.
+		URL:         "https://volcanoes.usgs.gov/hans-public/notice/" + notice.ID,
 		Description: text,
 		Color:       color,
 		Footer:      &discordgo.MessageEmbedFooter{Text: notice.Title},
-		Timestamp:   v.Sent.Time.Format(time.RFC3339),
-	}, nil
+		Timestamp:   notice.Sent.Format(time.RFC3339),
+	}
 }
 
 func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {

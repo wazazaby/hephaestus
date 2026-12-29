@@ -249,6 +249,9 @@ type reply struct {
 	components []discordgo.MessageComponent
 }
 
+// unanswered is what the user gets when USGS fails a command.
+const unanswered = "USGS is not answering right now, try again in a bit."
+
 // sorry is what the user gets when Discord refuses an answer, which would
 // otherwise look like the bot never answered.
 const sorry = "Something went wrong on my side, try again or with another volcano."
@@ -320,7 +323,7 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 	used := append(who, zap.String("command", data.Name), zap.Any("options", options), zap.Duration("took", time.Since(start)))
 	if err != nil {
 		b.logger.Error("unable to answer command", append(used, zap.Error(err))...)
-		r = reply{content: "USGS is not answering right now, try again in a bit."}
+		r = reply{content: unanswered}
 	} else {
 		b.logger.Info("command answered", used...)
 	}
@@ -388,7 +391,8 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		if err != nil {
 			return reply{}, fmt.Errorf("unable to get recent notices, err: %w", err)
 		}
-		return reply{embeds: []*discordgo.MessageEmbed{bulletinsEmbed(bulletins, intOption(data, "days", 7))}}, nil
+		embed, menu := bulletinsEmbed(bulletins, intOption(data, "days", 7))
+		return reply{embeds: []*discordgo.MessageEmbed{embed}, components: menu}, nil
 	case data.Name == "map":
 		region := "Alaska"
 		if o, ok := option(data, "region"); ok {
@@ -468,13 +472,17 @@ func (b *bot) answer(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 			}},
 		}, nil
 	case "notice":
-		embed, err := noticeEmbed(ctx, b.hans, v)
-		return reply{embeds: []*discordgo.MessageEmbed{embed}}, err
+		notice, err := b.hans.NewestNotice(ctx, v.VNum)
+		if err != nil {
+			return reply{}, fmt.Errorf("unable to get notice, err: %w", err)
+		}
+		return reply{embeds: []*discordgo.MessageEmbed{noticeEmbed(notice, v)}}, nil
 	case "sun":
 		w, _ := snap.sunWebcam(v)
 		return reply{embeds: []*discordgo.MessageEmbed{sunEmbed(v, w)}}, nil
 	case "history":
-		return reply{embeds: []*discordgo.MessageEmbed{historyEmbed(snap, v)}}, nil
+		embed, menu := historyEmbed(snap, v)
+		return reply{embeds: []*discordgo.MessageEmbed{embed}, components: menu}, nil
 	case "nearby":
 		info := snap.infos[v.VNum]
 		radius := float64(intOption(data, "radius", 100))
@@ -499,15 +507,33 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 		return reply{content: "Too few volcanoes have a recent image for a quiz right now."}, nil
 	}
 	// Nobody can tell black or foggy images apart: the first clear one of four
-	// volcanoes is shown, or the one that shows the most.
+	// volcanoes is shown, or the one that shows the most. It is a frame kept by
+	// [bot.rate], which no request to USGS can hold up.
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
-	answer, shown, best := watched[0], snap.webcams[watched[0].VNum][0].NewestImage, 0.0
+	answer, best := watched[0], 0.0
+	var decoded image.Image
 	for _, v := range watched[:4] {
-		if img, detail := b.daylight(snap.webcams[v.VNum][0]); detail > best {
-			answer, shown, best = v, img, detail
+		if picture, shows := clearest(snap.webcams[v.VNum][0].Code); shows > best {
+			answer, decoded, best = v, picture, shows
 		}
 		if best >= clarity.Clear {
 			break
+		}
+	}
+	// No frame is kept right after a first start.
+	if decoded == nil {
+		shown := snap.webcams[answer.VNum][0].NewestImage
+		for _, v := range watched[:4] {
+			if img, detail := b.daylight(snap.webcams[v.VNum][0]); detail > best {
+				answer, shown, best = v, img, detail
+			}
+			if best >= clarity.Clear {
+				break
+			}
+		}
+		var err error
+		if decoded, _, err = b.look(ctx, shown.URL); err != nil {
+			return reply{}, err
 		}
 	}
 
@@ -520,12 +546,8 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}
 	rand.Shuffle(len(choices), func(i, j int) { choices[i], choices[j] = choices[j], choices[i] })
 
-	// The image is attached, its URL would give the webcam away.
-	decoded, _, err := b.look(ctx, shown.URL)
-	if err != nil {
-		return reply{}, err
-	}
-	// The webcams print their name along the top or the bottom of their images.
+	// The image is attached, its URL would give the webcam away, and the
+	// webcams print their name along the top or the bottom of their images.
 	frame := decoded.Bounds()
 	margin := frame.Dy() * 7 / 100
 	frame.Min.Y, frame.Max.Y = frame.Min.Y+margin, frame.Max.Y-margin
@@ -576,32 +598,43 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 	b.mu.Lock()
 	sights := maps.Clone(b.sights)
 	b.mu.Unlock()
-	start, images := time.Now(), 0
-	var g errgroup.Group
-	g.SetLimit(8)
+	var pending []ashcam.Webcam
 	for _, cams := range snap.webcams {
 		for _, w := range cams {
-			seen := sights[w.Code]
-			if seen.Newest == w.NewestImage.URL {
-				continue
+			if sights[w.Code].Newest != w.NewestImage.URL {
+				pending = append(pending, w)
 			}
-			images++
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	start, images := time.Now(), len(pending)
+	// USGS hangs on about one request in ten: what fails gets a second try.
+	for try := range 2 {
+		var failed []ashcam.Webcam
+		var g errgroup.Group
+		g.SetLimit(8)
+		for _, w := range pending {
 			g.Go(func() error {
+				seen := sights[w.Code]
 				_, shows, err := b.look(ctx, w.CurrentThumbImageURL)
-				if err != nil {
-					b.logger.Warn("unable to rate image", zap.String("webcam", w.Code), zap.Error(err))
-					return nil
-				}
 				// A webcam seen for the first time in a day may have shown more before.
-				if known := len(seen.Best) > 0 && time.Since(seen.Best[len(seen.Best)-1].Taken) <= 24*time.Hour; !known && shows < clarity.Clear {
-					past, err := b.past(ctx, w)
-					if err != nil {
-						b.logger.Warn("unable to rate the last day", zap.String("webcam", w.Code), zap.Error(err))
-						return nil
-					}
+				if known := len(seen.Best) > 0 && time.Since(seen.Best[len(seen.Best)-1].Taken) <= 24*time.Hour; err == nil && !known && shows < clarity.Clear {
+					var past []rated
+					past, err = b.past(ctx, w)
 					for _, v := range past {
 						seen.add(v)
 					}
+				}
+				if err != nil {
+					if try > 0 {
+						b.logger.Warn("unable to rate image", zap.String("webcam", w.Code), zap.Error(err))
+					}
+					b.mu.Lock()
+					failed = append(failed, w)
+					b.mu.Unlock()
+					return nil
 				}
 				seen.add(rated{URL: w.NewestImage.URL, Taken: w.NewestImage.Time, Detail: shows})
 				seen.Newest = w.NewestImage.URL
@@ -626,15 +659,13 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 				return nil
 			})
 		}
-	}
-	g.Wait()
-	if images == 0 {
-		return
+		g.Wait()
+		pending = failed
 	}
 	b.mu.Lock()
 	b.save(sightsFile, b.sights)
 	b.mu.Unlock()
-	b.logger.Info("rated the new images", zap.Int("images", images), zap.Duration("took", time.Since(start)))
+	b.logger.Info("rated the new images", zap.Int("images", images), zap.Int("failed", len(pending)), zap.Duration("took", time.Since(start)))
 }
 
 // past rates one daytime image every two hours of the last day of a webcam,
@@ -642,7 +673,7 @@ func (b *bot) rate(ctx context.Context, snap *snapshot) {
 func (b *bot) past(ctx context.Context, w ashcam.Webcam) ([]rated, error) {
 	images, err := b.client.Images(ctx, w.Code, ashcam.ImageQuery{Since: time.Now().Add(-24 * time.Hour)})
 	if err != nil {
-		return nil, fmt.Errorf("unable to get images, err: %w", err)
+		return nil, fmt.Errorf("unable to list the last day, err: %w", err)
 	}
 	var seen []rated
 	last := w.NewestImage.Time
@@ -711,7 +742,8 @@ func (b *bot) brighten(snap *snapshot, embeds []*discordgo.MessageEmbed) {
 	}
 }
 
-// click answers a quiz button or the webcam menu of /webcams.
+// click answers a quiz button, the webcam menu of /webcams or the notice menu
+// of /history and /bulletins.
 func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, snap *snapshot, user *discordgo.User, data discordgo.MessageComponentInteractionData) {
 	kind, ids, _ := strings.Cut(data.CustomID, ":")
 	if kind == "webcam" {
@@ -728,6 +760,27 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Embeds: &embeds, Components: &menu}, discordgo.WithContext(ctx)); err != nil {
 			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 			s.FollowupMessageCreate(i.Interaction, false, &discordgo.WebhookParams{Content: sorry, Flags: discordgo.MessageFlagsEphemeral}, discordgo.WithContext(ctx))
+		}
+		return
+	}
+
+	if kind == "notice" {
+		// The notice is a message of its own, the list it is picked from stays.
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredChannelMessageWithSource}, discordgo.WithContext(ctx)); err != nil {
+			b.logger.Error("unable to acknowledge click", zap.String("component", data.CustomID), zap.Error(err))
+			return
+		}
+		edit := discordgo.WebhookEdit{}
+		if notice, err := b.hans.Notice(ctx, data.Values[0]); err != nil {
+			b.logger.Error("unable to get notice", zap.String("notice", data.Values[0]), zap.Error(err))
+			edit.Content = new(unanswered)
+		} else {
+			// The menu of /bulletins names no volcano: every section is shown.
+			v, _ := find(snap.volcanoes, func(v hans.Volcano) bool { return v.VNum == ids })
+			edit.Embeds = &[]*discordgo.MessageEmbed{noticeEmbed(notice, v)}
+		}
+		if _, err := s.InteractionResponseEdit(i.Interaction, &edit, discordgo.WithContext(ctx)); err != nil {
+			b.logger.Error("unable to answer click", zap.String("component", data.CustomID), zap.Error(err))
 		}
 		return
 	}
@@ -781,6 +834,17 @@ func webcamMenu(cams []ashcam.Webcam, selected string) []discordgo.MessageCompon
 	}
 	return []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{
 		discordgo.SelectMenu{CustomID: "webcam", Placeholder: "Pick a webcam", Options: options},
+	}}}
+}
+
+// noticeMenu lists notices to read in full. Its identifier ends with the
+// volcano to read about, or with nothing for all of them.
+func noticeMenu(vnum string, options []discordgo.SelectMenuOption) []discordgo.MessageComponent {
+	if len(options) == 0 {
+		return nil
+	}
+	return []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+		discordgo.SelectMenu{CustomID: "notice:" + vnum, Placeholder: "Read one in full", Options: options},
 	}}}
 }
 

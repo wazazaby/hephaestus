@@ -25,8 +25,8 @@ github.com/vrischmann/envconfig v1.4.1 h1:fucz2HsoAkJCLgIngWdWqLNxNjdWD14zfrLF6E
 github.com/vrischmann/envconfig v1.4.1/go.mod h1:cX3p+/PEssil6fWwzIS7kf8iFpli3giuxXGHxckucYc=
 github.com/wazazaby/ashcam-go v0.3.0 h1:LoZiRmOuX7gr40PA00pHB4UlvjMcitC1fMXh2cxa+ps=
 github.com/wazazaby/ashcam-go v0.3.0/go.mod h1:a/ym8HiM4MLTF0Ye7klaza+N9ZpeB6OZZHrfXOWHJCU=
-github.com/wazazaby/hans-go v0.1.0 h1:LV5zXk//qwnN1GGoISk0M3dycQFO3qeQtty+siUiu1c=
-github.com/wazazaby/hans-go v0.1.0/go.mod h1:zsS++bvbSv90JyPK6yNIDgmj1yo8pUeOy/4vn8eCXZk=
+github.com/wazazaby/hans-go v0.2.0 h1:jfWfambMI/KnPKdqUpWp8Q3dD6lXSlI5fmum6BtTMcU=
+github.com/wazazaby/hans-go v0.2.0/go.mod h1:zsS++bvbSv90JyPK6yNIDgmj1yo8pUeOy/4vn8eCXZk=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.uber.org/multierr v1.10.0 h1:S0h4aNzvfcFsC3dRF1jLoaov7oRaKqRGC/pUEJ2yvPQ=

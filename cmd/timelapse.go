@@ -44,6 +44,27 @@ func kept(code string) []string {
 	})
 }
 
+// clearest returns the kept frame of a webcam that shows the most, the newest
+// of the clear ones when there are, and its [clarity.Detail].
+func clearest(code string) (image.Image, float64) {
+	var best image.Image
+	var shows float64
+	for _, name := range slices.Backward(kept(code)) {
+		data, _ := os.ReadFile(name)
+		picture, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil {
+			continue
+		}
+		if detail := clarity.Detail(picture); detail > shows {
+			best, shows = picture, detail
+		}
+		if shows >= clarity.Clear {
+			break
+		}
+	}
+	return best, shows
+}
+
 // timelapse animates the last 24 hours of a webcam: from the frames [bot.rate]
 // kept when it has six of them, from USGS otherwise.
 func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*bytes.Buffer, error) {
