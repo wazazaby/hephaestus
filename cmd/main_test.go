@@ -211,7 +211,11 @@ func check(t *testing.T, name string, r reply, want ...string) {
 // HANS is asked through the transport [usgs] sets.
 var notices = hans.NewClient(hans.WithBaseURL("http://usgs"), hans.WithHTTPClient(httpClient))
 
-func TestCommands(t *testing.T) {
+// The commands run on the fake clock: the pauses of the clients between two
+// tries, when USGS is down, take no time.
+func TestCommands(t *testing.T) { synctest.Test(t, testCommands) }
+
+func testCommands(t *testing.T) {
 	// The bot saves its files where it runs, and remembers what it asked USGS.
 	t.Chdir(t.TempDir())
 	backfilled.Clear()
@@ -257,13 +261,6 @@ func TestCommands(t *testing.T) {
 	b.rate(ctx, snap)
 	sorted := b.sorted(snap)
 
-	// c1 is ten days old. /month asks USGS for the days it has no frame of,
-	// which leaves out the day of its image of an hour ago: that frame is of
-	// another size here, and is skipped.
-	monthFrames := 9
-	if (unix-hour)/day != unix/day {
-		monthFrames = 10
-	}
 	// A command is written as it is typed: its name, then the volcano or the
 	// options it takes.
 	tests := map[string][]string{
@@ -285,14 +282,17 @@ func TestCommands(t *testing.T) {
 		"compare 3":      {"Cam [c3], on a clear day", "http://ashcam/clear.jpg", "Cam [c3], latest", "http://ashcam/c3.jpg"},
 		"compare 2":      {"I have nothing to show for Bravo here"},
 		"timelapse 3":    {"Cam [c1]", "The last 24 hours.", "attachment://timelapse.gif", "timelapse.gif, 1 frames of (400,300)"},
-		"month 3":        {"Cam [c1]", "The last 30 days, one image a day.", fmt.Sprintf("month.gif, %d frames of (400,300)", monthFrames)},
-		"notice 3":       {"Charlie\nhttps://volcanoes.usgs.gov/hans-public/notice/weekly\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
-		"notice 5":       {"I have nothing to show for Alpha here"},
-		"history 5":      {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN.", "\nnull"},
-		"activity":       {"gone", "http://ashcam/newer.jpg", "Cam [c1]", "http://ashcam/older.jpg"},
-		"quiz":           {"Too few volcanoes have a recent image"},
-		"leaderboard":    {"**Quiz leaderboard**\n🥇 <@bob>: 4 right out of 4\n🥈 <@cy>: 2 right out of 3\n🥉 <@ann>: 2 right out of 5\n4. <@dan>: 0 right out of 1", "!dee"},
-		"tallest":        {"**1. [Unmonitored]()**, 6000 m", "**2. [Delta](http://v/delta%204)**, 5000 m", "**3. [Alpha]", "**4. [Bravo]", "**6. [Zulu]"},
+		// c1 has ten days of images. /month asks USGS for the days it has no
+		// frame of, which leaves out the day of its image of an hour ago: that
+		// frame is of another size here, and is skipped.
+		"month 3":     {"Cam [c1]", "The last 30 days, one image a day.", "month.gif, 9 frames of (400,300)"},
+		"notice 3":    {"Charlie\nhttps://volcanoes.usgs.gov/hans-public/notice/weekly\n**Lava & ash**\n\nLine one\ntwo\n\n- **bold** item\nAVO Weekly", "!Not it"},
+		"notice 5":    {"I have nothing to show for Alpha here"},
+		"history 5":   {"Alpha over the last year", "No notice in the last year, it is NORMAL / GREEN.", "\nnull"},
+		"activity":    {"gone", "http://ashcam/newer.jpg", "Cam [c1]", "http://ashcam/older.jpg"},
+		"quiz":        {"Too few volcanoes have a recent image"},
+		"leaderboard": {"**Quiz leaderboard**\n🥇 <@bob>: 4 right out of 4\n🥈 <@cy>: 2 right out of 3\n🥉 <@ann>: 2 right out of 5\n4. <@dan>: 0 right out of 1", "!dee"},
+		"tallest":     {"**1. [Unmonitored]()**, 6000 m", "**2. [Delta](http://v/delta%204)**, 5000 m", "**3. [Alpha]", "**4. [Bravo]", "**6. [Zulu]"},
 		"bulletins": {"Observatory bulletins, last 7 days", at("<t:%d:f> **[Daily Update](http://b/new)**, HVO\nBravo\n\n", hour), "**[Weekly Update](http://b/old)**, AVO\nCharlie" + strings.Repeat("é", 100),
 			`"custom_id":"notice:","placeholder":"Read one in full"`, `"label":"` + time.Unix(unix-hour, 0).UTC().Format("Jan 2") + `, Daily Update, HVO","value":"new","description":"Bravo"`,
 			`, Weekly Update, AVO","value":"old","description":"Charlie` + strings.Repeat("é", 93) + `","default"`},
