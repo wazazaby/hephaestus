@@ -54,12 +54,15 @@ Then, with Go 1.27+:
 
     HEPHAESTUS_TOKEN=<bot token> HEPHAESTUS_GUILD_ID=<server id> go run ./cmd
 
+Or copy `.env.example` to `.env`, fill it in and run `make run`.
+
 `HEPHAESTUS_GUILD_ID` is optional: with it the commands show up at once in that server, without it they are registered globally.
 
 Or with Docker:
 
-    docker build -t hephaestus .
-    docker run -e HEPHAESTUS_TOKEN=<bot token> -v hephaestus:/data hephaestus
+    docker run -e HEPHAESTUS_TOKEN=<bot token> -v hephaestus:/data ghcr.io/wazazaby/hephaestus
+
+CI publishes that image on each push to `dev`. `docker build -t hephaestus .` builds it locally.
 
 ## State
 
