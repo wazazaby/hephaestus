@@ -5,8 +5,8 @@ go 1.27
 require (
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/vrischmann/envconfig v1.4.1
-	github.com/wazazaby/ashcam-go v0.3.0
-	github.com/wazazaby/hans-go v0.2.0
+	github.com/wazazaby/ashcam-go v0.3.1
+	github.com/wazazaby/hans-go v0.2.1
 	go.uber.org/zap v1.28.0
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
