@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"slices"
 	"strings"
@@ -82,15 +83,47 @@ func find[E any](s []E, f func(E) bool) (E, bool) {
 	return zero, false
 }
 
+func filter[T any](seq iter.Seq[T], keep func(T) bool) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for v := range seq {
+			if keep(v) && !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+func apply[T, U any](seq iter.Seq[T], f func(T) U) iter.Seq[U] {
+	return func(yield func(U) bool) {
+		for v := range seq {
+			if !yield(f(v)) {
+				return
+			}
+		}
+	}
+}
+
+// take stops at the nth value, without asking seq for one more.
+func take[T any](seq iter.Seq[T], n int) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		left := n
+		for v := range seq {
+			if left--; !yield(v) || left == 0 {
+				return
+			}
+		}
+	}
+}
+
 // withWebcams returns the volcanoes that have a recent webcam image.
 func (s *snapshot) withWebcams() []hans.Volcano {
-	return slices.DeleteFunc(slices.Clone(s.volcanoes), func(v hans.Volcano) bool { return len(s.webcams[v.VNum]) == 0 })
+	return slices.Collect(filter(slices.Values(s.volcanoes), func(v hans.Volcano) bool { return len(s.webcams[v.VNum]) > 0 }))
 }
 
 // erupting returns the volcanoes at ORANGE or RED, the most active first, four at most.
 func (s *snapshot) erupting() []hans.Volcano {
-	erupting := slices.DeleteFunc(slices.Clone(s.volcanoes), func(v hans.Volcano) bool { return v.ColorCode.Rank() < hans.Orange.Rank() })
-	slices.SortStableFunc(erupting, func(a, b hans.Volcano) int { return byRank(b, a) })
+	active := filter(slices.Values(s.volcanoes), func(v hans.Volcano) bool { return v.ColorCode.Rank() >= hans.Orange.Rank() })
+	erupting := slices.SortedStableFunc(active, func(a, b hans.Volcano) int { return byRank(b, a) })
 	return erupting[:min(len(erupting), 4)]
 }
 

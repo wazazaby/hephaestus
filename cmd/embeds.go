@@ -92,15 +92,13 @@ func digestEmbed(snap *snapshot) *discordgo.MessageEmbed {
 	embed := statusEmbed(snap)
 	embed.Title, embed.Timestamp = "Volcano digest", time.Now().Format(time.RFC3339)
 
-	var recent []string
-	for _, n := range snap.notices {
-		if time.Since(n.Sent.Time) < 24*time.Hour {
-			_, emoji := colorOf(n.ColorCode)
-			recent = append(recent, fmt.Sprintf("%s **%s**: [%s / %s](%s), <t:%d:R>", emoji, n.Name, n.AlertLevel, n.ColorCode, n.URL, n.Sent.Unix()))
-		}
-	}
+	today := filter(slices.Values(snap.notices), func(n hans.VONA) bool { return time.Since(n.Sent.Time) < 24*time.Hour })
+	recent := slices.Collect(take(apply(today, func(n hans.VONA) string {
+		_, emoji := colorOf(n.ColorCode)
+		return fmt.Sprintf("%s **%s**: [%s / %s](%s), <t:%d:R>", emoji, n.Name, n.AlertLevel, n.ColorCode, n.URL, n.Sent.Unix())
+	}), 10))
 	if len(recent) > 0 {
-		embed.Description += "\n\n**Notices in the last 24 hours**\n" + strings.Join(recent[:min(len(recent), 10)], "\n")
+		embed.Description += "\n\n**Notices in the last 24 hours**\n" + strings.Join(recent, "\n")
 	}
 
 	if watched := snap.withWebcams(); len(watched) > 0 {
@@ -146,10 +144,9 @@ func bulletinsEmbed(bulletins []hans.Notice, days int64) (*discordgo.MessageEmbe
 		Color: 0x3498db,
 	}
 
-	bulletins = slices.DeleteFunc(slices.Clone(bulletins), func(b hans.Notice) bool {
-		return time.Since(b.Sent.Time) > time.Duration(days)*24*time.Hour
-	})
-	slices.SortFunc(bulletins, func(a, b hans.Notice) int { return b.Sent.Compare(a.Sent.Time) })
+	bulletins = slices.SortedFunc(filter(slices.Values(bulletins), func(b hans.Notice) bool {
+		return time.Since(b.Sent.Time) <= time.Duration(days)*24*time.Hour
+	}), func(a, b hans.Notice) int { return b.Sent.Compare(a.Sent.Time) })
 	const maxLines = 15
 	var lines []string
 	var options []discordgo.SelectMenuOption
@@ -222,7 +219,7 @@ func historyEmbed(snap *snapshot, v hans.Volcano) (*discordgo.MessageEmbed, []di
 		Color: color,
 	}
 
-	notices := slices.DeleteFunc(slices.Clone(snap.notices), func(n hans.VONA) bool { return n.VNum != v.VNum })
+	notices := slices.Collect(filter(slices.Values(snap.notices), func(n hans.VONA) bool { return n.VNum == v.VNum }))
 	if len(notices) == 0 {
 		embed.Description = "No notice in the last year, it is " + status(v) + "."
 		return embed, nil
@@ -354,13 +351,11 @@ func noticeEmbed(notice hans.FullNotice, v hans.Volcano) *discordgo.MessageEmbed
 }
 
 func webcamEmbeds(cams []ashcam.Webcam, color int) []*discordgo.MessageEmbed {
-	var embeds []*discordgo.MessageEmbed
-	for _, w := range cams[:min(len(cams), 4)] {
+	return slices.Collect(apply(take(slices.Values(cams), 4), func(w ashcam.Webcam) *discordgo.MessageEmbed {
 		embed := imageEmbed(w.Name, color, w.NewestImage)
 		embed.URL = w.ExternalURL
-		embeds = append(embeds, embed)
-	}
-	return embeds
+		return embed
+	}))
 }
 
 // nearbyEmbed lists the webcams around a volcano, nearest first, whatever the
@@ -432,10 +427,8 @@ func activityEmbeds(ctx context.Context, client *ashcam.Client, snap *snapshot) 
 	}
 	slices.SortFunc(images, func(a, b ashcam.Image) int { return b.Time.Compare(a.Time) })
 
-	var embeds []*discordgo.MessageEmbed
-	for _, img := range images[:min(len(images), 4)] {
+	return slices.Collect(apply(take(slices.Values(images), 4), func(img ashcam.Image) *discordgo.MessageEmbed {
 		w, _ := find(snap.catalog, func(w ashcam.Webcam) bool { return w.Code == img.WebcamCode })
-		embeds = append(embeds, imageEmbed(cmp.Or(w.Name, img.WebcamCode), 0xe74c3c, img))
-	}
-	return embeds, nil
+		return imageEmbed(cmp.Or(w.Name, img.WebcamCode), 0xe74c3c, img)
+	})), nil
 }

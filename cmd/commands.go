@@ -219,9 +219,9 @@ type sight struct {
 func (s *sight) add(v rated) {
 	// Past clear, a busier view is not a better one.
 	v.Detail = min(v.Detail, clarity.Clear)
-	s.Best = append(slices.DeleteFunc(slices.Clone(s.Best), func(o rated) bool {
-		return time.Since(o.Taken) > 24*time.Hour || o.Detail <= v.Detail
-	}), v)
+	s.Best = append(slices.Collect(filter(slices.Values(s.Best), func(o rated) bool {
+		return time.Since(o.Taken) <= 24*time.Hour && o.Detail > v.Detail
+	})), v)
 }
 
 // score is how a member does at the quiz.
@@ -295,12 +295,12 @@ func (b *bot) handle(ctx context.Context, s *discordgo.Session, i *discordgo.Int
 		// The name is the only option with an autocomplete.
 		name, _ := option(data, "name")
 		query := strings.ToLower(name.StringValue())
-		var choices []*discordgo.ApplicationCommandOptionChoice
-		for _, v := range snap.volcanoes {
-			if len(choices) < 25 && strings.Contains(strings.ToLower(v.Name), query) && snap.usable(data.Name, v) {
-				choices = append(choices, &discordgo.ApplicationCommandOptionChoice{Name: v.Name, Value: v.VNum})
-			}
-		}
+		matching := filter(slices.Values(snap.volcanoes), func(v hans.Volcano) bool {
+			return strings.Contains(strings.ToLower(v.Name), query) && snap.usable(data.Name, v)
+		})
+		choices := slices.Collect(apply(take(matching, 25), func(v hans.Volcano) *discordgo.ApplicationCommandOptionChoice {
+			return &discordgo.ApplicationCommandOptionChoice{Name: v.Name, Value: v.VNum}
+		}))
 		s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 			Type: discordgo.InteractionApplicationCommandAutocompleteResult,
 			Data: &discordgo.InteractionResponseData{Choices: choices},
@@ -540,12 +540,8 @@ func (b *bot) quiz(ctx context.Context, snap *snapshot) (reply, error) {
 	}
 
 	rand.Shuffle(len(watched), func(i, j int) { watched[i], watched[j] = watched[j], watched[i] })
-	choices := []hans.Volcano{answer}
-	for _, v := range watched {
-		if len(choices) < 4 && v.VNum != answer.VNum {
-			choices = append(choices, v)
-		}
-	}
+	others := filter(slices.Values(watched), func(v hans.Volcano) bool { return v.VNum != answer.VNum })
+	choices := slices.AppendSeq([]hans.Volcano{answer}, take(others, 3))
 	rand.Shuffle(len(choices), func(i, j int) { choices[i], choices[j] = choices[j], choices[i] })
 
 	// The image is attached, its URL would give the webcam away, and the
@@ -833,10 +829,9 @@ func (b *bot) click(ctx context.Context, s *discordgo.Session, i *discordgo.Inte
 
 // webcamMenu lists the webcams of a volcano to pick one from.
 func webcamMenu(cams []ashcam.Webcam, selected string) []discordgo.MessageComponent {
-	var options []discordgo.SelectMenuOption
-	for _, w := range cams[:min(len(cams), 25)] {
-		options = append(options, discordgo.SelectMenuOption{Label: w.Name, Value: w.Code, Default: w.Code == selected})
-	}
+	options := slices.Collect(apply(take(slices.Values(cams), 25), func(w ashcam.Webcam) discordgo.SelectMenuOption {
+		return discordgo.SelectMenuOption{Label: w.Name, Value: w.Code, Default: w.Code == selected}
+	}))
 	return []discordgo.MessageComponent{discordgo.ActionsRow{Components: []discordgo.MessageComponent{
 		discordgo.SelectMenu{CustomID: "webcam", Placeholder: "Pick a webcam", Options: options},
 	}}}

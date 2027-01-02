@@ -1019,3 +1019,22 @@ func TestLoops(t *testing.T) {
 		t.Run(name, func(t *testing.T) { synctest.Test(t, loop) })
 	}
 }
+
+func TestPipelines(t *testing.T) {
+	asked := 0
+	numbers := func(yield func(int) bool) {
+		for n := 1; ; n++ {
+			if asked++; !yield(n) {
+				return
+			}
+		}
+	}
+	even := filter(numbers, func(n int) bool { return n%2 == 0 })
+	got := slices.Collect(take(apply(even, strconv.Itoa), 3))
+	if want := []string{"2", "4", "6"}; !slices.Equal(got, want) || asked != 6 {
+		t.Errorf("got %v after asking for %d numbers, want %v after 6", got, asked, want)
+	}
+	if got := slices.Collect(take(slices.Values([]int{1, 2}), 3)); !slices.Equal(got, []int{1, 2}) {
+		t.Errorf("got %v, want the two values there are", got)
+	}
+}

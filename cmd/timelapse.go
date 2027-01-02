@@ -109,7 +109,7 @@ func timelapse(ctx context.Context, client *ashcam.Client, w ashcam.Webcam) (*by
 	}
 
 	// Night images are mostly black, they are only used when there is nothing else.
-	day := slices.DeleteFunc(slices.Clone(images), func(i ashcam.Image) bool { return i.TimeOfDay == ashcam.Night })
+	day := slices.Collect(filter(slices.Values(images), func(i ashcam.Image) bool { return i.TimeOfDay != ashcam.Night }))
 	if len(day) >= 2 {
 		images = day
 	}
